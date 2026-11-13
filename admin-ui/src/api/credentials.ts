@@ -700,8 +700,28 @@ export async function setLogGovernanceConfig(
   return data
 }
 
+export interface CachePolicy {
+  fixed: boolean
+  readPercent: number
+  creationPercent: number
+  tiered: boolean
+  mediumContextThreshold: number
+  highContextThreshold: number
+  ultraContextThreshold: number
+  lowReadPercent: number
+  lowCreationPercent: number
+  mediumReadPercent: number
+  mediumCreationPercent: number
+  highReadPercent: number
+  highCreationPercent: number
+  ultraReadPercent: number
+  ultraCreationPercent: number
+  jitterPercent: number
+}
+
 export interface CacheMeteringConfig {
   enabled: boolean
+  policy: CachePolicy
 }
 
 /** 会话粘性路由配置 + 运行时统计 */

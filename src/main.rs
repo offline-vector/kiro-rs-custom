@@ -326,6 +326,7 @@ async fn main() {
         CacheMeter::from_env(cache_metering_persist_path)
             .await
             .with_enabled(cache_metering_enabled)
+            .with_policy(config.cache_metering_policy)
             .with_capacity(cache_metering_capacity)
             .with_flush_interval_secs(cache_metering_flush_interval)
             .with_miss_diagnostics(cache_metering_miss_diagnostics),

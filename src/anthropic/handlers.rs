@@ -175,7 +175,9 @@ impl UsageSource {
 
     /// 由「上游是否给了精确用量」与「本地模拟是否覆盖到前缀」推断来源。
     pub fn resolve(has_provider_usage: bool, cache_usage: &super::cache_metering::CacheUsage) -> Self {
-        if has_provider_usage {
+        if cache_usage.policy.is_some() {
+            Self::Simulated
+        } else if has_provider_usage {
             Self::Provider
         } else if cache_usage.cache_covered_est > 0 {
             Self::Simulated
@@ -680,8 +682,8 @@ pub(super) fn map_provider_error(err: Error) -> Response {
 
 /// 解析普通非流式响应的最终 Anthropic usage。
 ///
-/// 返回 `(uncached_input, output, cache_write, cache_read)`。精确 provider 快照优先；
-/// 缺失时才使用 contextUsage/输入估算和本地 CacheMeter 分摊。
+/// 返回 `(uncached_input, output, cache_write, cache_read)`。输入总量与输出优先取
+/// provider 快照；固定模式始终重分输入分类。缺失时使用 contextUsage/估算总量。
 fn resolve_non_stream_usage(
     fallback_total_input_tokens: i32,
     context_total_input_tokens: Option<i32>,
@@ -691,11 +693,12 @@ fn resolve_non_stream_usage(
 ) -> (i32, i32, i32, i32) {
     if let Some(usage) = provider_usage {
         let usage = usage.sanitized();
+        let (input, creation, read) = cache_usage.classify_provider_input(usage.uncached_input_tokens, usage.cache_write_input_tokens, usage.cache_read_input_tokens);
         return (
-            usage.uncached_input_tokens,
+            input,
             usage.output_tokens,
-            usage.cache_write_input_tokens,
-            usage.cache_read_input_tokens,
+            creation,
+            read,
         );
     }
 
@@ -2234,6 +2237,7 @@ pub(crate) async fn execute_non_stream_request(
         "cache_creation_input_tokens": cache_creation_tokens,
         "cache_read_input_tokens": cache_read_tokens
     });
+    cache_usage.attach_creation_details(&mut usage_json, cache_creation_tokens);
     // 透传上游 meteringEvent 的 credit_* 字段，让客户端拿到与 Kiro
     // 后端口径一致的计费元数据；只在收到过 meteringEvent 时才追加。
     if let Some(m) = &metering {
@@ -3639,11 +3643,22 @@ mod tests {
     }
 
     #[test]
+    fn fixed_cache_policy_non_stream_reclassifies_provider_input() {
+        use crate::anthropic::cache_policy::CachePolicy;
+        let cache = super::super::cache_metering::CacheUsage {policy:Some(CachePolicy {fixed:true,..Default::default()}),..Default::default()};
+        assert_eq!(resolve_non_stream_usage(10_000,Some(10_010),10,cache,None),(160,10,840,9000));
+        let provider = TokenUsage {uncached_input_tokens:3,output_tokens:11,cache_read_input_tokens:7,cache_write_input_tokens:4};
+        assert_eq!(resolve_non_stream_usage(10_000,None,10,cache,Some(provider)),(0,11,1,13));
+        assert!(matches!(UsageSource::resolve(true, &cache), UsageSource::Simulated));
+    }
+
+    #[test]
     fn non_stream_usage_prefers_sanitized_provider_snapshot() {
         let fallback_cache = super::super::cache_metering::CacheUsage {
             cache_read: 25,
             cache_covered_est: 50,
             prompt_total_est: 100,
+            ..Default::default()
         };
         let provider = TokenUsage {
             uncached_input_tokens: 3,
@@ -3664,6 +3679,7 @@ mod tests {
             cache_read: 25,
             cache_covered_est: 50,
             prompt_total_est: 100,
+            ..Default::default()
         };
 
         // context 80 - output 9 = 71，再按 50/100 分摊：35 / 18 / 18。

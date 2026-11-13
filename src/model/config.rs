@@ -359,6 +359,10 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_metering_enabled: Option<bool>,
 
+    /// Optional fixed cache classification; defaults to the original breakpoint mode.
+    #[serde(default)]
+    pub cache_metering_policy: crate::anthropic::cache_policy::CachePolicy,
+
     /// prompt cache 计量模拟的条目上限。未设置时回落到 `KIRO_RS_CACHE_CAPACITY`
     /// 环境变量，再回落到内置默认 262144。
     ///
@@ -618,6 +622,7 @@ impl Default for Config {
             default_endpoint: default_endpoint(),
             api_domain: ApiDomain::default(),
             cache_metering_enabled: None,
+            cache_metering_policy: Default::default(),
             cache_metering_capacity: None,
             cache_metering_persist_enabled: None,
             cache_metering_flush_interval_secs: None,

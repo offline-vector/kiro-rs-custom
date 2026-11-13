@@ -1654,12 +1654,12 @@ pub struct StreamContext {
 impl StreamContext {
     /// 解析 Anthropic 口径的 `(uncached_input, cache_write, cache_read)`。
     ///
-    /// 精确 `metadataEvent.tokenUsage` 优先；只有上游未提供该事件时，才按
-    /// contextUsage/请求估算总量与本地 CacheMeter 比例回退。
+    /// 输入总量优先取 `metadataEvent.tokenUsage`，缺失时取 contextUsage/请求估算。
+    /// 固定模式始终按配置比例重分输入；原版模式保留 provider 的输入分类。
     pub fn resolved_usage(&self) -> (i32, i32, i32) {
         if let Some(usage) = self.provider_token_usage {
             let usage = usage.sanitized();
-            return (
+            return self.cache_usage.classify_provider_input(
                 usage.uncached_input_tokens,
                 usage.cache_write_input_tokens,
                 usage.cache_read_input_tokens,
@@ -1785,7 +1785,7 @@ impl StreamContext {
 
     /// 生成 message_start 事件
     pub fn create_message_start_event(&self) -> serde_json::Value {
-        json!({
+        let mut event = json!({
             "type": "message_start",
             "message": {
                 "id": self.message_id,
@@ -1802,7 +1802,17 @@ impl StreamContext {
                     "cache_read_input_tokens": 0
                 }
             }
-        })
+        });
+        if self.cache_usage.policy.is_some() {
+            let (input, creation, read) = self.cache_usage.split_against_total(self.input_tokens);
+            let usage = &mut event["message"]["usage"];
+            usage["input_tokens"] = json!(input);
+            usage["output_tokens"] = json!(0);
+            usage["cache_creation_input_tokens"] = json!(creation);
+            usage["cache_read_input_tokens"] = json!(read);
+            self.cache_usage.attach_creation_details(usage, creation);
+        }
+        event
     }
 
     /// 生成初始事件序列 (message_start + 文本块 start)
@@ -2775,13 +2785,19 @@ impl StreamContext {
         let final_output_tokens = self.resolved_output_tokens();
 
         // 生成最终事件（message_delta + message_stop）
-        events.extend(self.state_manager.generate_final_events(
+        let mut final_events = self.state_manager.generate_final_events(
             final_input_tokens,
             final_output_tokens,
             cache_creation,
             cache_read,
             self.metering.as_ref(),
-        ));
+        );
+        for event in &mut final_events {
+            if event.data.get("usage").is_some() {
+                self.cache_usage.attach_creation_details(&mut event.data["usage"], cache_creation);
+            }
+        }
+        events.extend(final_events);
 
         events
     }
@@ -5687,6 +5703,30 @@ mod tests {
     }
 
     #[test]
+    fn fixed_cache_policy_stream_usage_and_ttl_match() {
+        use crate::anthropic::cache_policy::CachePolicy;
+        use crate::anthropic::cache_metering::CacheUsage;
+        let mut ctx = StreamContext::new_with_thinking("claude-opus-5-5", 10_000, false, HashMap::new(), test_known_tools());
+        ctx.cache_usage = CacheUsage {policy:Some(CachePolicy {fixed:true,..Default::default()}),one_hour:true,..Default::default()};
+        let start = ctx.create_message_start_event();
+        assert_eq!(start["message"]["usage"]["cache_read_input_tokens"], json!(9000));
+        assert_eq!(start["message"]["usage"]["cache_creation"]["ephemeral_1h_input_tokens"], json!(840));
+        ctx.output_tokens = 10;
+        ctx.context_input_tokens = Some(10_010);
+        let events = ctx.generate_final_events();
+        let end = events.iter().find(|e| e.data["type"] == "message_delta").unwrap();
+        assert_eq!(end.data["usage"]["input_tokens"], json!(160));
+        assert_eq!(end.data["usage"]["output_tokens"], json!(10));
+        assert_eq!(end.data["usage"]["cache_read_input_tokens"], json!(9000));
+        assert_eq!(end.data["usage"]["cache_creation_input_tokens"], json!(840));
+        assert_eq!(end.data["usage"]["cache_creation"]["ephemeral_5m_input_tokens"], json!(0));
+        assert_eq!(end.data["usage"]["cache_creation"]["ephemeral_1h_input_tokens"], json!(840));
+        ctx.provider_token_usage = Some(TokenUsage {uncached_input_tokens:3,cache_write_input_tokens:4,cache_read_input_tokens:7,output_tokens:11});
+        assert_eq!(ctx.resolved_usage(), (0,1,13));
+        assert_eq!(ctx.resolved_output_tokens(), 11);
+    }
+
+    #[test]
     fn provider_usage_overrides_fallback_and_keeps_the_latest_snapshot() {
         use crate::anthropic::cache_metering::CacheUsage;
         use crate::kiro::model::events::MetadataEvent;
@@ -5705,6 +5745,7 @@ mod tests {
             cache_read: 25,
             cache_covered_est: 50,
             prompt_total_est: 100,
+            ..Default::default()
         };
 
         let _ = ctx.process_kiro_event(&Event::Metadata(MetadataEvent {
@@ -5751,6 +5792,7 @@ mod tests {
             cache_read: 25,
             cache_covered_est: 50,
             prompt_total_est: 100,
+            ..Default::default()
         };
 
         // context 80 - output 9 = 71；按 cache_covered_est/prompt_total_est = 50/100
@@ -5785,6 +5827,7 @@ mod tests {
                 cache_read: 25,
                 cache_covered_est: 50,
                 prompt_total_est: 100,
+                ..Default::default()
             };
             ctx.resolved_usage()
         };

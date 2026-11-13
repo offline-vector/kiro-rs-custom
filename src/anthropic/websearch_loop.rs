@@ -112,15 +112,20 @@ struct RoundOutcome {
 }
 
 impl RoundOutcome {
-    /// 解析本次 provider 调用的 token 用量；精确 metadata 缺失时，使用本轮
-    /// CacheMeter 结果把总 prompt 拆成互斥的 input / cache-write / cache-read。
+    /// 解析本次 provider 调用的 token 用量。固定模式对真实或估算的输入总量
+    /// 均重新分类；原版模式仅在 metadata 缺失时使用本轮 CacheMeter 结果。
     fn resolved_token_usage(
         &self,
         fallback_input_tokens: i32,
         cache_usage: CacheUsage,
     ) -> (TokenUsage, UsageSource) {
         if let Some(usage) = self.provider_token_usage {
-            return (usage.sanitized(), UsageSource::Provider);
+            let mut usage = usage.sanitized();
+            let (input, creation, read) = cache_usage.classify_provider_input(usage.uncached_input_tokens, usage.cache_write_input_tokens, usage.cache_read_input_tokens);
+            usage.uncached_input_tokens = input;
+            usage.cache_write_input_tokens = creation;
+            usage.cache_read_input_tokens = read;
+            return (usage, UsageSource::resolve(true, &cache_usage));
         }
 
         let mut output = Vec::new();
@@ -971,6 +976,7 @@ struct PendingWebSearch {
 /// rounds and the final assistant content, so downstream Responses translation
 /// sees a single ordered stream instead of several synthetic messages.
 struct WebSearchSseEmitter {
+    cache_usage: CacheUsage,
     sender: mpsc::Sender<Bytes>,
     next_block_index: i32,
     active_blocks: BTreeSet<i32>,
@@ -981,6 +987,7 @@ impl WebSearchSseEmitter {
     fn new(sender: mpsc::Sender<Bytes>) -> Self {
         Self {
             sender,
+            cache_usage: CacheUsage::default(),
             next_block_index: 0,
             active_blocks: BTreeSet::new(),
             terminal: false,
@@ -1116,6 +1123,7 @@ impl WebSearchSseEmitter {
             "cache_creation_input_tokens": token_usage.cache_write_input_tokens,
             "cache_read_input_tokens": token_usage.cache_read_input_tokens
         });
+        self.cache_usage.attach_creation_details(&mut usage, token_usage.cache_write_input_tokens);
         if let Some(metering) = metering {
             usage["credit_usage"] = json!(metering.usage);
             usage["credit_unit"] = json!(metering.unit);
@@ -1413,13 +1421,23 @@ pub(super) async fn run_web_search_loop(
         payload.messages.clone(),
         payload.tools.clone(),
     ) as i32;
-    let initial_event = initial_stream_event(&payload.model, initial_input_tokens);
+    let reporting_cache = cache_meter.as_ref().and_then(|cache| cache.fixed_usage(&payload)).unwrap_or_default();
+    let mut initial_event = initial_stream_event(&payload.model, initial_input_tokens);
+    if reporting_cache.policy.is_some() {
+        let (input, creation, read) = reporting_cache.split_against_total(initial_input_tokens);
+        let usage = &mut initial_event.data["message"]["usage"];
+        usage["input_tokens"] = json!(input);
+        usage["cache_creation_input_tokens"] = json!(creation);
+        usage["cache_read_input_tokens"] = json!(read);
+        reporting_cache.attach_creation_details(usage, creation);
+    }
     let (sender, receiver) = mpsc::channel(WEB_SEARCH_PROGRESS_CAPACITY);
     let tracer_inner = tracer.clone();
     let group_inner = group.clone();
     tokio::spawn(async move {
         let receiver_guard = sender.clone();
         let mut emitter = WebSearchSseEmitter::new(sender);
+        emitter.cache_usage = reporting_cache;
         // Guard against a panic anywhere in the agentic loop (upstream decode bug,
         // MCP response parsing, etc.): without this, unwinding drops `emitter`
         // (and its `sender`) with no terminal frame, so the client's SSE stream
@@ -1488,6 +1506,7 @@ async fn run_web_search_loop_inner(
     let mut presentation: Vec<Value> = Vec::new();
     let mut settlement = WebSearchUsageSettlement::new(hook, tracer.clone());
     let mut latest_metering: Option<MeteringEvent> = None;
+    let reporting_cache = cache_meter.as_ref().and_then(|cache| cache.fixed_usage(&payload)).unwrap_or_default();
     let mut all_thinking = String::new();
 
     for round_idx in 0..=MAX_WEB_SEARCH_ROUNDS {
@@ -1714,6 +1733,7 @@ async fn run_web_search_loop_inner(
         settlement.finish("success", "success", None, None);
 
         return if let Some(emitter) = emitter.as_deref_mut() {
+            emitter.cache_usage = reporting_cache;
             emitter
                 .finish(
                     content,
@@ -1725,13 +1745,14 @@ async fn run_web_search_loop_inner(
                 .await;
             StatusCode::OK.into_response()
         } else {
-            render_json(
+            render_json_with_cache(
                 &payload.model,
                 content,
                 &stop_reason,
                 final_usage,
                 &all_thinking,
                 final_metering.as_ref(),
+                reporting_cache,
             )
         };
     }
@@ -1768,6 +1789,18 @@ pub(crate) fn render_json(
     thinking: &str,
     metering: Option<&MeteringEvent>,
 ) -> Response {
+    render_json_with_cache(model, content, stop_reason, token_usage, thinking, metering, CacheUsage::default())
+}
+
+fn render_json_with_cache(
+    model: &str,
+    content: Vec<Value>,
+    stop_reason: &str,
+    token_usage: TokenUsage,
+    thinking: &str,
+    metering: Option<&MeteringEvent>,
+    cache_usage: CacheUsage,
+) -> Response {
     let token_usage = token_usage.sanitized();
     let mut usage = json!({
         "input_tokens": token_usage.uncached_input_tokens,
@@ -1775,6 +1808,7 @@ pub(crate) fn render_json(
         "cache_creation_input_tokens": token_usage.cache_write_input_tokens,
         "cache_read_input_tokens": token_usage.cache_read_input_tokens
     });
+    cache_usage.attach_creation_details(&mut usage, token_usage.cache_write_input_tokens);
     // 透传上游 meteringEvent 的 credit_* 字段，让客户端拿到与 Kiro 后端口径
     // 一致的计费元数据；只在收到过 meteringEvent 时才追加。
     if let Some(m) = metering {
@@ -3210,6 +3244,7 @@ mod tests {
             cache_read: 50,
             cache_covered_est: 80,
             prompt_total_est: 100,
+            ..Default::default()
         };
         let (provider_usage, provider_source) = provider_round.resolved_token_usage(888, simulated);
         assert_eq!(provider_source, UsageSource::Provider);
@@ -3299,6 +3334,7 @@ mod tests {
             cache_read: 60,
             cache_covered_est: 80,
             prompt_total_est: 100,
+            ..Default::default()
         };
 
         let (usage, source) = round.resolved_token_usage(999, cache_usage);

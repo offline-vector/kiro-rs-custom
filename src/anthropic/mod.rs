@@ -23,6 +23,7 @@
 //! ```
 
 pub mod cache_metering;
+pub mod cache_policy;
 mod converter;
 mod handlers;
 mod middleware;

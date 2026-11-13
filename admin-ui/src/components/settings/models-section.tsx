@@ -22,11 +22,31 @@ import {
 import { reportSaveError } from '@/components/settings/report-error'
 import { extractErrorMessage, cn, parseError } from '@/lib/utils'
 import type { CustomModelItem, AvailableModelItem } from '@/types/api'
+import type { CachePolicy } from '@/api/credentials'
 import { ToolCompatibilitySetting } from '@/components/settings/tool-compatibility-setting'
 
 // ──── 厂商定义 ────────────────────────────────────────────────────────────
 
 type VendorKey = 'anthropic' | 'openai' | 'kiro' | 'custom'
+
+const DEFAULT_CACHE_POLICY: CachePolicy = {
+  fixed: false,
+  readPercent: 90,
+  creationPercent: 8.4,
+  tiered: false,
+  mediumContextThreshold: 12000,
+  highContextThreshold: 120000,
+  ultraContextThreshold: 500000,
+  lowReadPercent: 60,
+  lowCreationPercent: 20,
+  mediumReadPercent: 68,
+  mediumCreationPercent: 17,
+  highReadPercent: 75,
+  highCreationPercent: 15,
+  ultraReadPercent: 80,
+  ultraCreationPercent: 12,
+  jitterPercent: 0,
+}
 
 const VENDORS: { key: VendorKey; label: string; icon: React.ReactNode }[] = [
   { key: 'anthropic', label: 'Anthropic', icon: <Bot className="h-3.5 w-3.5" /> },
@@ -98,6 +118,34 @@ export function ModelsSection() {
   const { mutate: mutateCacheMetering } = useSetCacheMeteringConfig()
   const cacheSaver = useFieldSaver(mutateCacheMetering, reportSaveError)
   const cacheMeteringEnabled = cacheMetering?.enabled ?? true
+  const policy = cacheMetering?.policy ?? DEFAULT_CACHE_POLICY
+  const [cacheDraft, setCacheDraft] = useState<CachePolicy>(DEFAULT_CACHE_POLICY)
+  useEffect(() => {
+    const next = { ...DEFAULT_CACHE_POLICY, ...policy }
+    // Existing v0.9.8 configs used 12k as the only threshold. Keep them
+    // compatible while presenting the new three-band defaults.
+    if (!next.tiered && next.highContextThreshold <= next.mediumContextThreshold) {
+      next.highContextThreshold = 120000
+    }
+    if (next.ultraContextThreshold <= next.highContextThreshold) {
+      next.ultraContextThreshold = 500000
+    }
+    setCacheDraft(next)
+  }, [policy])
+  const updateCacheDraft = <K extends keyof CachePolicy>(field: K, value: CachePolicy[K]) => {
+    setCacheDraft((previous) => ({ ...previous, [field]: value }))
+  }
+  const validBand = (read: number, creation: number) => Number.isFinite(read) && Number.isFinite(creation) && read >= 0 && creation >= 0 && read + creation <= 100
+  const validThreshold = Number.isInteger(cacheDraft.mediumContextThreshold) && cacheDraft.mediumContextThreshold > 0
+    && Number.isInteger(cacheDraft.highContextThreshold) && cacheDraft.highContextThreshold > cacheDraft.mediumContextThreshold
+    && Number.isInteger(cacheDraft.ultraContextThreshold) && cacheDraft.ultraContextThreshold > cacheDraft.highContextThreshold
+  const validPercentages = validBand(cacheDraft.readPercent, cacheDraft.creationPercent)
+    && validBand(cacheDraft.lowReadPercent, cacheDraft.lowCreationPercent)
+    && validBand(cacheDraft.mediumReadPercent, cacheDraft.mediumCreationPercent)
+    && validBand(cacheDraft.highReadPercent, cacheDraft.highCreationPercent)
+    && validBand(cacheDraft.ultraReadPercent, cacheDraft.ultraCreationPercent)
+    && Number.isFinite(cacheDraft.jitterPercent) && cacheDraft.jitterPercent >= 0 && cacheDraft.jitterPercent <= 100
+    && validThreshold
 
   // 会话粘性路由
   const { data: affinity, isLoading: affinityLoading } = useSessionAffinityConfig()
@@ -216,7 +264,7 @@ export function ModelsSection() {
           label="模拟 prompt cache 计量"
           hint={
             cacheMeteringEnabled
-              ? '按客户端声明的 cache_control 断点估算缓存读取与创建，如实上报命中量；终端客户端（如 Claude Code、Cursor）可正常识别缓存命中'
+              ? policy.fixed ? '以本次输入总量为基准，统一按下方比例拆分；上游返回真实用量时也覆盖其缓存分类，输入总量保持不变' : '按客户端声明的 cache_control、前缀断点和有效期模拟缓存命中'
               : '输入 Token 全额计入 input tokens，缓存两项恒为 0；彻底关闭缓存计量模拟'
           }
           checked={cacheMeteringEnabled}
@@ -225,6 +273,85 @@ export function ModelsSection() {
           saved={cacheSaver.isSaved('cacheMetering')}
           disabled={cacheLoading}
         />
+        {cacheMeteringEnabled && <>
+          <SettingSwitch
+            label="固定比例模拟"
+            hint="开启后首次请求和重复请求都按相同比例拆分。关闭后恢复原版断点算法。仅改变本地用量分类，不降低 Kiro 实际扣费。"
+            checked={policy.fixed}
+            onChange={(fixed) => cacheSaver.save('cachePolicy', { policy: { ...policy, fixed } })}
+            pending={cacheSaver.isSaving('cachePolicy')}
+            saved={cacheSaver.isSaved('cachePolicy')}
+            disabled={cacheLoading || cacheSaver.isSaving('cachePercentages')}
+          />
+          {policy.fixed && <div className="space-y-3 px-4 py-4">
+            <SettingSwitch
+              label="低 / 中 / 高 / 超高上下文分档"
+              hint="按本次请求输入总量选择档位：低档小于中档阈值，中档小于高档阈值，高档小于超高档阈值，超高档大于等于超高档阈值。"
+              checked={cacheDraft.tiered}
+              onChange={(tiered) => cacheSaver.save('cacheTiered', { policy: { ...policy, ...cacheDraft, fixed: true, tiered } })}
+              pending={cacheSaver.isSaving('cacheTiered')}
+              saved={cacheSaver.isSaved('cacheTiered')}
+              disabled={cacheLoading || cacheSaver.isSaving('cachePercentages')}
+            />
+            {cacheDraft.tiered ? <>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="space-y-2 text-sm" htmlFor="cache-medium-context-threshold">
+                  <span>中档起始阈值（输入 Token）</span>
+                  <Input id="cache-medium-context-threshold" type="number" min="1" step="1" value={cacheDraft.mediumContextThreshold} onChange={(e) => updateCacheDraft('mediumContextThreshold', Number(e.target.value))} />
+                </label>
+                <label className="space-y-2 text-sm" htmlFor="cache-high-context-threshold">
+                  <span>高档起始阈值（输入 Token）</span>
+                  <Input id="cache-high-context-threshold" type="number" min="1" step="1" value={cacheDraft.highContextThreshold} onChange={(e) => updateCacheDraft('highContextThreshold', Number(e.target.value))} />
+                </label>
+                <label className="space-y-2 text-sm" htmlFor="cache-ultra-context-threshold">
+                  <span>超高档起始阈值（输入 Token）</span>
+                  <Input id="cache-ultra-context-threshold" type="number" min="1" step="1" value={cacheDraft.ultraContextThreshold} onChange={(e) => updateCacheDraft('ultraContextThreshold', Number(e.target.value))} />
+                </label>
+              </div>
+              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                <div className="space-y-3 rounded-md border p-3">
+                  <div className="text-sm font-medium">低上下文（&lt; 中档阈值）</div>
+                  <label className="space-y-2 text-sm" htmlFor="cache-low-read-percent"><span>缓存读取（%）</span><Input id="cache-low-read-percent" type="number" min="0" max="100" step="0.1" value={cacheDraft.lowReadPercent} onChange={(e) => updateCacheDraft('lowReadPercent', Number(e.target.value))} /></label>
+                  <label className="space-y-2 text-sm" htmlFor="cache-low-creation-percent"><span>缓存写入（%）</span><Input id="cache-low-creation-percent" type="number" min="0" max="100" step="0.1" value={cacheDraft.lowCreationPercent} onChange={(e) => updateCacheDraft('lowCreationPercent', Number(e.target.value))} /></label>
+                  <p className="text-xs text-muted-foreground">普通输入：{(100 - cacheDraft.lowReadPercent - cacheDraft.lowCreationPercent).toFixed(2)}%</p>
+                </div>
+                <div className="space-y-3 rounded-md border p-3">
+                  <div className="text-sm font-medium">中上下文（中档至高档阈值）</div>
+                  <label className="space-y-2 text-sm" htmlFor="cache-medium-read-percent"><span>缓存读取（%）</span><Input id="cache-medium-read-percent" type="number" min="0" max="100" step="0.1" value={cacheDraft.mediumReadPercent} onChange={(e) => updateCacheDraft('mediumReadPercent', Number(e.target.value))} /></label>
+                  <label className="space-y-2 text-sm" htmlFor="cache-medium-creation-percent"><span>缓存写入（%）</span><Input id="cache-medium-creation-percent" type="number" min="0" max="100" step="0.1" value={cacheDraft.mediumCreationPercent} onChange={(e) => updateCacheDraft('mediumCreationPercent', Number(e.target.value))} /></label>
+                  <p className="text-xs text-muted-foreground">普通输入：{(100 - cacheDraft.mediumReadPercent - cacheDraft.mediumCreationPercent).toFixed(2)}%</p>
+                </div>
+                <div className="space-y-3 rounded-md border p-3">
+                  <div className="text-sm font-medium">高上下文（高档至超高档阈值）</div>
+                  <label className="space-y-2 text-sm" htmlFor="cache-high-read-percent"><span>缓存读取（%）</span><Input id="cache-high-read-percent" type="number" min="0" max="100" step="0.1" value={cacheDraft.highReadPercent} onChange={(e) => updateCacheDraft('highReadPercent', Number(e.target.value))} /></label>
+                  <label className="space-y-2 text-sm" htmlFor="cache-high-creation-percent"><span>缓存写入（%）</span><Input id="cache-high-creation-percent" type="number" min="0" max="100" step="0.1" value={cacheDraft.highCreationPercent} onChange={(e) => updateCacheDraft('highCreationPercent', Number(e.target.value))} /></label>
+                  <p className="text-xs text-muted-foreground">普通输入：{(100 - cacheDraft.highReadPercent - cacheDraft.highCreationPercent).toFixed(2)}%</p>
+                </div>
+                <div className="space-y-3 rounded-md border p-3">
+                  <div className="text-sm font-medium">超高上下文（≥ 超高档阈值）</div>
+                  <label className="space-y-2 text-sm" htmlFor="cache-ultra-read-percent"><span>缓存读取（%）</span><Input id="cache-ultra-read-percent" type="number" min="0" max="100" step="0.1" value={cacheDraft.ultraReadPercent} onChange={(e) => updateCacheDraft('ultraReadPercent', Number(e.target.value))} /></label>
+                  <label className="space-y-2 text-sm" htmlFor="cache-ultra-creation-percent"><span>缓存写入（%）</span><Input id="cache-ultra-creation-percent" type="number" min="0" max="100" step="0.1" value={cacheDraft.ultraCreationPercent} onChange={(e) => updateCacheDraft('ultraCreationPercent', Number(e.target.value))} /></label>
+                  <p className="text-xs text-muted-foreground">普通输入：{(100 - cacheDraft.ultraReadPercent - cacheDraft.ultraCreationPercent).toFixed(2)}%</p>
+                </div>
+              </div>
+            </> : <div className="grid gap-4 sm:grid-cols-2">
+              <label className="space-y-2 text-sm" htmlFor="cache-read-percent"><span>缓存读取占输入总量（%）</span><Input id="cache-read-percent" type="number" min="0" max="100" step="0.1" value={cacheDraft.readPercent} onChange={(e) => updateCacheDraft('readPercent', Number(e.target.value))} /></label>
+              <label className="space-y-2 text-sm" htmlFor="cache-creation-percent"><span>缓存写入占输入总量（%）</span><Input id="cache-creation-percent" type="number" min="0" max="100" step="0.1" value={cacheDraft.creationPercent} onChange={(e) => updateCacheDraft('creationPercent', Number(e.target.value))} /></label>
+            </div>}
+            <label className="block max-w-sm space-y-2 text-sm" htmlFor="cache-jitter-percent">
+              <span>随机浮动上限（百分点）</span>
+              <Input id="cache-jitter-percent" type="number" min="0" max="100" step="0.1" value={cacheDraft.jitterPercent} onChange={(e) => updateCacheDraft('jitterPercent', Number(e.target.value))} />
+            </label>
+            <p className={cn('text-sm', validPercentages ? 'text-muted-foreground' : 'text-destructive')} role="status">
+              {validPercentages ? `随机浮动为 ±${cacheDraft.jitterPercent.toFixed(2)} 个百分点；每次请求三项合计 100%，token 取整后仍保持总量一致。` : '请输入合法阈值和 0–100 的比例，读取与写入比例合计不能超过 100%。'}
+            </p>
+            <p className="text-xs text-muted-foreground">响应包含缓存写入的 5m / 1h 明细：默认归入 5m；请求任一缓存断点声明 1h 时归入 1h。浮动只影响本地用量分类，不改变上游真实扣费，也不覆盖上游真实总输入。</p>
+            <Button disabled={!validPercentages || cacheLoading || cacheSaver.isSaving('cachePercentages') || cacheSaver.isSaving('cachePolicy')} onClick={() => cacheSaver.save('cachePercentages', { policy: { ...policy, ...cacheDraft, fixed: true } })}>
+              {cacheSaver.isSaving('cachePercentages') ? '保存中…' : cacheSaver.isSaved('cachePercentages') ? '已保存' : '保存比例'}
+            </Button>
+            <span className="ml-3 text-xs text-muted-foreground">保存后立即生效，无需重启</span>
+          </div>}
+        </>}
       </SettingGroup>
 
       <SettingGroup

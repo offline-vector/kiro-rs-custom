@@ -329,6 +329,7 @@ pub struct AdminService {
     usage_recorder: Option<crate::admin::usage_stats::SharedRecorder>,
     /// prompt cache 本地计量模拟句柄（开关运行时可改）
     cache_meter: Option<crate::anthropic::cache_metering::SharedCacheMeter>,
+    cache_metering_update_lock: parking_lot::Mutex<()>,
     /// 自定义响应头管理器（热重载）
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     custom_headers_update_lock: Mutex<()>,
@@ -686,6 +687,7 @@ impl AdminService {
             trace_store: None,
             usage_recorder: None,
             cache_meter: None,
+            cache_metering_update_lock: parking_lot::Mutex::new(()),
             custom_headers: None,
             custom_headers_update_lock: Mutex::new(()),
             quota_alerts: Err("额度告警服务尚未初始化".into()),
@@ -779,6 +781,7 @@ impl AdminService {
         if let Some(meter) = self.cache_meter.as_ref() {
             let stats = meter.stats_total();
             return CacheMeteringConfigResponse {
+                policy: meter.policy(),
                 enabled: meter.is_enabled(),
                 capacity: meter.capacity(),
                 persist_enabled: meter.persist_enabled(),
@@ -802,6 +805,7 @@ impl AdminService {
 
         let config = self.token_manager.config();
         CacheMeteringConfigResponse {
+            policy: config.cache_metering_policy,
             enabled: config
                 .cache_metering_enabled
                 .or_else(CacheMeter::metering_enabled_from_env)
@@ -831,20 +835,24 @@ impl AdminService {
         &self,
         req: SetCacheMeteringConfigRequest,
     ) -> Result<CacheMeteringConfigResponse, AdminServiceError> {
-        let Some(enabled) = req.enabled else {
+        if req.enabled.is_none() && req.policy.is_none() {
             return Err(AdminServiceError::InvalidCredential(
-                "请提供 enabled 字段".to_string(),
+                "请提供 enabled 或 policy 字段".to_string(),
             ));
-        };
-
-        if let Some(meter) = &self.cache_meter {
-            meter.set_enabled(enabled);
         }
-        if let Err(e) = self
-            .token_manager
-            .update_config_file(|config| config.cache_metering_enabled = Some(enabled))
-        {
-            tracing::warn!("持久化 prompt cache 计量开关配置失败: {}", e);
+        if let Some(policy) = req.policy {
+            policy.validate().map_err(|e| AdminServiceError::InvalidCredential(e.into()))?;
+        }
+        let _guard = self.cache_metering_update_lock.lock();
+        self.token_manager.update_config_file(|config| {
+            if let Some(enabled) = req.enabled { config.cache_metering_enabled = Some(enabled); }
+            if let Some(policy) = req.policy { config.cache_metering_policy = policy; }
+        }).map_err(|e| AdminServiceError::InternalError(format!("保存缓存配置失败: {e}")))?;
+        if let Some(meter) = &self.cache_meter {
+            if let Some(enabled) = req.enabled { meter.set_enabled(enabled); }
+            if let Some(policy) = req.policy {
+                meter.set_policy(policy).map_err(|e| AdminServiceError::InvalidCredential(e.into()))?;
+            }
         }
 
         Ok(self.get_cache_metering_config())
@@ -5593,6 +5601,31 @@ mod cache_metering_config_tests {
         AdminService::new(manager, Vec::new())
     }
 
+    #[tokio::test]
+    async fn cache_policy_persists_and_rejects_failed_or_invalid_saves() {
+        use crate::anthropic::cache_policy::CachePolicy;
+        let dir = std::env::temp_dir().join(format!("kiro-cache-policy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{}").unwrap();
+        let meter = Arc::new(CacheMeter::new(None));
+        let service = service_with(Config::load(&path).unwrap()).with_cache_meter(meter.clone());
+        let policy = CachePolicy { fixed:true, read_percent:90.0, creation_percent:8.4, ..Default::default() };
+        service.set_cache_metering_config(SetCacheMeteringConfigRequest { policy:Some(policy), ..Default::default() }).unwrap();
+        assert_eq!(meter.policy(), policy);
+        assert_eq!(Config::load(&path).unwrap().cache_metering_policy, policy);
+        let invalid = CachePolicy {read_percent:99.0, ..policy};
+        assert!(service.set_cache_metering_config(SetCacheMeteringConfigRequest {policy:Some(invalid), ..Default::default()}).is_err());
+        assert_eq!(meter.policy(), policy);
+        assert_eq!(Config::load(&path).unwrap().cache_metering_policy, policy);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(service.set_cache_metering_config(SetCacheMeteringConfigRequest {policy:Some(CachePolicy::default()),enabled:Some(false)}).is_err());
+        assert_eq!(meter.policy(), policy);
+        assert!(meter.is_enabled());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Review Focus 4：句柄缺失时 stats 为 null、配置回落到 config/env/默认，不得 panic。
     #[tokio::test]
     async fn config_falls_back_without_cache_meter_handle() {
@@ -5670,6 +5703,7 @@ mod cache_metering_config_tests {
         let resp = service
             .set_cache_metering_config(SetCacheMeteringConfigRequest {
                 enabled: Some(false),
+                ..Default::default()
             })
             .expect("PUT 应成功");
         let after = serde_json::to_value(&resp).unwrap();

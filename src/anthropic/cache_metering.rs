@@ -95,6 +95,10 @@ fn default_entry_ttl() -> i64 {
 /// total 上得到缓存覆盖部分，剩余即未缓存的 `input_tokens`，三者互斥相加 == total。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CacheUsage {
+    pub policy: Option<super::cache_policy::CachePolicy>,
+    pub one_hour: bool,
+    /// Stable random seed for this request's optional percentage jitter.
+    pub jitter_seed: u64,
     /// 缓存读取 token（estimate 口径，最深命中段累计）。
     /// creation 部分 = `cache_covered_est − cache_read`，无需单独存储。
     pub cache_read: i32,
@@ -108,13 +112,16 @@ impl CacheUsage {
     /// 按真实 total 口径把 prompt 拆成三个互斥的部分，返回
     /// `(input_tokens, cache_creation, cache_read)`，相加严格 == `total_real`。
     ///
-    /// 语义与 Anthropic 官方 usage 字段一致，不做任何计费向的再加工：
+    /// 固定模式使用配置比例；以下前缀命中语义仅适用于原版模式：
     /// - `cache_read`：命中此前写入过的最长前缀（本次无需重新处理的部分）
     /// - `cache_creation`：被断点覆盖但未命中、本次新写入缓存的部分
     /// - `input_tokens`：最深断点之后未被缓存覆盖的尾部
     ///
     /// estimate 口径与真实 total 口径的尺度差异通过无量纲比例分摊消除。
     pub fn split_against_total(&self, total_real: i32) -> (i32, i32, i32) {
+        if let Some(policy) = self.policy {
+            return policy.split_with_seed(total_real, self.jitter_seed);
+        }
         let total = total_real.max(0);
         if self.cache_covered_est <= 0 || self.prompt_total_est <= 0 {
             return (total, 0, 0);
@@ -146,6 +153,23 @@ impl CacheUsage {
         }
 
         (uncached_tail, cache_creation, cache_read)
+    }
+
+    pub fn attach_creation_details(&self, usage: &mut serde_json::Value, creation: i32) {
+        if self.policy.is_some() {
+            usage["cache_creation"] = super::cache_policy::creation_details(creation, self.one_hour);
+        }
+    }
+
+    /// Fixed mode also reclassifies real provider input, without changing its total.
+    pub fn classify_provider_input(&self, input: i32, creation: i32, read: i32) -> (i32, i32, i32) {
+        match self.policy {
+            Some(policy) => policy.split_with_seed(
+                input.max(0).saturating_add(creation.max(0)).saturating_add(read.max(0)),
+                self.jitter_seed,
+            ),
+            None => (input, creation, read),
+        }
     }
 }
 
@@ -455,6 +479,7 @@ pub struct CacheMeter {
     miss_diagnostics: bool,
     /// 落盘间隔（秒），构造后不变
     flush_interval_secs: u64,
+    policy: parking_lot::RwLock<super::cache_policy::CachePolicy>,
 }
 
 /// 单次查找的结果与 miss 归因。
@@ -568,6 +593,7 @@ impl CacheMeter {
             capacity: DEFAULT_CAPACITY,
             miss_diagnostics: true,
             flush_interval_secs: DEFAULT_FLUSH_INTERVAL_SECS,
+            policy: parking_lot::RwLock::new(Default::default()),
         }
     }
 
@@ -587,6 +613,39 @@ impl CacheMeter {
     pub fn with_enabled(self, enabled: bool) -> Self {
         self.set_enabled(enabled);
         self
+    }
+
+    pub fn policy(&self) -> super::cache_policy::CachePolicy {
+        *self.policy.read()
+    }
+
+    pub fn set_policy(&self, policy: super::cache_policy::CachePolicy) -> Result<(), &'static str> {
+        policy.validate()?;
+        *self.policy.write() = policy;
+        Ok(())
+    }
+
+    pub fn with_policy(self, policy: super::cache_policy::CachePolicy) -> Self {
+        if let Err(error) = self.set_policy(policy) {
+            tracing::warn!(%error, "Invalid cache policy; retaining breakpoint mode");
+        }
+        self
+    }
+
+    pub(crate) fn fixed_usage(&self, req: &MessagesRequest) -> Option<CacheUsage> {
+        if !self.is_enabled() { return None; }
+        let policy = self.policy();
+        if !policy.fixed { return None; }
+        let jitter_seed = fastrand::u64(..);
+        let (_, creation, read) = policy.split_with_seed(1_000_000, jitter_seed);
+        Some(CacheUsage {
+            cache_read: read,
+            cache_covered_est: read + creation,
+            prompt_total_est: 1_000_000,
+            policy: Some(policy),
+            one_hour: super::cache_policy::request_uses_one_hour(req),
+            jitter_seed,
+        })
     }
 
     /// builder 风格设置生效容量。调用方应先用 `resolve_capacity` 算出钳制后的值。
@@ -1403,6 +1462,9 @@ pub async fn compute_cache_usage(
     if !cache.is_enabled() {
         return CacheUsage::default();
     }
+    if let Some(usage) = cache.fixed_usage(req) {
+        return usage;
+    }
 
     let blocks = extract_blocks(req);
     if blocks.is_empty() {
@@ -1536,6 +1598,7 @@ pub async fn compute_cache_usage(
         cache_read: max_read_tokens as i32,
         cache_covered_est: covered_tokens as i32,
         prompt_total_est: prompt_total_est as i32,
+        ..Default::default()
     }
 }
 
@@ -1549,6 +1612,9 @@ pub fn compute_cache_usage_sync(
     // 总开关关闭：不查不写，全量 prompt 计入 input（缓存两项为 0）。
     if !cache.is_enabled() {
         return CacheUsage::default();
+    }
+    if let Some(usage) = cache.fixed_usage(req) {
+        return usage;
     }
 
     let blocks = extract_blocks(req);
@@ -1648,6 +1714,7 @@ pub fn compute_cache_usage_sync(
         cache_read: max_read_tokens as i32,
         cache_covered_est: covered_tokens as i32,
         prompt_total_est: prompt_total_est as i32,
+        ..Default::default()
     }
 }
 
@@ -1952,6 +2019,7 @@ mod tests {
             cache_read: 30,
             cache_covered_est: 80,
             prompt_total_est: 100,
+            ..Default::default()
         };
         let (input, creation, read) = u.split_against_total(1000);
         assert_eq!(input + creation + read, 1000);
@@ -1967,6 +2035,7 @@ mod tests {
             cache_read: 0,
             cache_covered_est: 100,
             prompt_total_est: 100,
+            ..Default::default()
         };
         let (input, creation, read) = u.split_against_total(94_000);
         assert_eq!(input, 1);
@@ -1976,6 +2045,7 @@ mod tests {
             cache_read: 100,
             cache_covered_est: 100,
             prompt_total_est: 100,
+            ..Default::default()
         };
         let (input, creation, read) = hit.split_against_total(94_000);
         assert_eq!(input, 1);
@@ -1992,6 +2062,7 @@ mod tests {
             cache_read: 0,
             cache_covered_est: 0,
             prompt_total_est: 100,
+            ..Default::default()
         };
         assert_eq!(u.split_against_total(500), (500, 0, 0));
     }
@@ -4071,6 +4142,25 @@ mod tests {
         assert_eq!((input, creation, read), (12_345, 0, 0));
     }
 
+    #[tokio::test]
+    async fn fixed_cache_policy_is_snapshotted_and_switchable() {
+        use super::super::cache_policy::CachePolicy;
+        let cache = CacheMeter::new(None).with_policy(CachePolicy {fixed:true,..Default::default()});
+        let req: MessagesRequest = serde_json::from_value(serde_json::json!({"model":"claude-opus-5-5","messages":[{"role":"user","content":"hello"}],"cache_control":{"type":"ephemeral","ttl":"1h"}})).unwrap();
+        let first = compute_cache_usage(&cache, &req, 1).await;
+        assert!(first.one_hour);
+        assert_eq!(first.split_against_total(10_000), (160,840,9000));
+        cache.set_policy(CachePolicy {fixed:true,read_percent:80.0,creation_percent:10.0,..Default::default()}).unwrap();
+        let second = compute_cache_usage_sync(&cache, &req, 1);
+        assert_eq!(second.split_against_total(10_000), (1000,1000,8000));
+        assert_eq!(first.split_against_total(10_000), (160,840,9000));
+        cache.set_enabled(false);
+        assert_eq!(compute_cache_usage(&cache, &req, 1).await.split_against_total(10_000), (10_000,0,0));
+        cache.set_enabled(true);
+        cache.set_policy(CachePolicy::default()).unwrap();
+        assert!(compute_cache_usage_sync(&cache, &req, 1).policy.is_none());
+    }
+
     /// 全量命中的长对话：命中前缀原样上报为 cache_read，只有最新提问计入 input。
     #[test]
     fn test_full_prefix_hit_reports_true_cache_read() {
@@ -4079,6 +4169,7 @@ mod tests {
             cache_read: 100_000,
             cache_covered_est: 100_000,
             prompt_total_est: 101_000,
+            ..Default::default()
         };
 
         let (input, creation, read) = usage.split_against_total(101_000);

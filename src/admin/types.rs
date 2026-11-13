@@ -834,6 +834,7 @@ pub struct CacheMeteringStatsResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CacheMeteringConfigResponse {
+    pub policy: crate::anthropic::cache_policy::CachePolicy,
     /// 计量模拟是否启用
     pub enabled: bool,
     /// 生效条目上限
@@ -854,6 +855,8 @@ pub struct CacheMeteringConfigResponse {
 pub struct SetCacheMeteringConfigRequest {
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub policy: Option<crate::anthropic::cache_policy::CachePolicy>,
 }
 
 /// 会话粘性路由配置 + 运行时统计响应。
