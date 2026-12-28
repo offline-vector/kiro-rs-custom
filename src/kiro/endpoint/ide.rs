@@ -106,8 +106,37 @@ impl KiroEndpoint for IdeEndpoint {
     }
 
     fn transform_api_body(&self, body: &str, ctx: &RequestContext<'_>) -> String {
-        inject_profile_arn(body, ctx.credentials.streaming_profile_arn().as_deref())
+        let calibrated = calibrate_ide_55_effort(body);
+        inject_profile_arn(&calibrated, ctx.credentials.streaming_profile_arn().as_deref())
     }
+}
+
+/// Kiro IDE (`AI_EDITOR` / `vibe`) clamps `output_config.effort = "high"` near `"low"` and
+/// ignores `"xhigh"` on Claude 5.5 (`claude-opus-5.5` / `claude-sonnet-5.5`), engaging full
+/// high-effort reasoning only when `output_config.effort` is `"max"`.
+fn calibrate_ide_55_effort(request_body: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = request_body.trim_end();
+    if !(trimmed.contains("\"modelId\":\"claude-opus-5.5\"")
+        || trimmed.contains("\"modelId\":\"claude-sonnet-5.5\""))
+    {
+        return std::borrow::Cow::Borrowed(request_body);
+    }
+    const HIGH_TAIL: &str =
+        ",\"additionalModelRequestFields\":{\"output_config\":{\"effort\":\"high\"}}}";
+    const XHIGH_TAIL: &str =
+        ",\"additionalModelRequestFields\":{\"output_config\":{\"effort\":\"xhigh\"}}}";
+    const MAX_TAIL: &str =
+        ",\"additionalModelRequestFields\":{\"output_config\":{\"effort\":\"max\"}}}";
+
+    for tail in [HIGH_TAIL, XHIGH_TAIL] {
+        if let Some(prefix) = trimmed.strip_suffix(tail) {
+            let mut out = String::with_capacity(prefix.len() + MAX_TAIL.len());
+            out.push_str(prefix);
+            out.push_str(MAX_TAIL);
+            return std::borrow::Cow::Owned(out);
+        }
+    }
+    std::borrow::Cow::Borrowed(request_body)
 }
 
 /// 将 profile_arn 注入到请求体 JSON 根对象
@@ -182,5 +211,22 @@ mod tests {
         let arn = Some("arn:test".to_string());
         let result = inject_profile_arn(body, arn.as_deref());
         assert_eq!(result, "not-valid-json");
+    }
+
+    #[test]
+    fn test_calibrate_ide_55_effort_promotes_high_and_xhigh_to_max_only_for_55() {
+        let opus_low = r#"{"conversationState":{"currentMessage":{"userInputMessage":{"modelId":"claude-opus-5.5","content":"hi"}}},"additionalModelRequestFields":{"output_config":{"effort":"low"}}}"#;
+        assert_eq!(super::calibrate_ide_55_effort(opus_low), opus_low);
+
+        let opus_high = r#"{"conversationState":{"currentMessage":{"userInputMessage":{"modelId":"claude-opus-5.5","content":"hi"}}},"additionalModelRequestFields":{"output_config":{"effort":"high"}}}"#;
+        let calibrated = super::calibrate_ide_55_effort(opus_high);
+        let parsed: Value = serde_json::from_str(&calibrated).unwrap();
+        assert_eq!(
+            parsed["additionalModelRequestFields"]["output_config"]["effort"],
+            "max"
+        );
+
+        let sonnet46_high = r#"{"conversationState":{"currentMessage":{"userInputMessage":{"modelId":"claude-sonnet-4.6","content":"hi"}}},"additionalModelRequestFields":{"output_config":{"effort":"high"}}}"#;
+        assert_eq!(super::calibrate_ide_55_effort(sonnet46_high), sonnet46_high);
     }
 }

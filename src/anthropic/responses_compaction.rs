@@ -1257,6 +1257,7 @@ mod tests {
             thinking: None,
             output_config: None,
             cache_control: None,
+            ..Default::default()
         };
         assert!(matches!(
             convert_compact(&request),
@@ -1471,6 +1472,7 @@ mod tests {
             thinking: None,
             output_config: None,
             cache_control: None,
+            ..Default::default()
         };
         let wrapper = super::super::super::converter::convert_request_with_mode(
             &request,

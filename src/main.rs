@@ -206,7 +206,7 @@ async fn main() {
         api_url: config.count_tokens_api_url.clone(),
         api_key: config.count_tokens_api_key.clone(),
         auth_type: config.count_tokens_auth_type.clone(),
-        proxy: proxy_config,
+        proxy: proxy_config.clone(),
         tls_backend: config.tls_backend,
     });
 
@@ -337,7 +337,8 @@ async fn main() {
             .with_policy(config.cache_metering_policy)
             .with_capacity(cache_metering_capacity)
             .with_flush_interval_secs(cache_metering_flush_interval)
-            .with_miss_diagnostics(cache_metering_miss_diagnostics),
+            .with_miss_diagnostics(cache_metering_miss_diagnostics)
+            .with_min_token_threshold(config.anthropic_strict_compat),
     );
     cache_meter.clone().spawn_background();
     if !cache_metering_enabled {
@@ -400,6 +401,33 @@ async fn main() {
         });
     }
 
+    let thinking_sig_authority = std::sync::Arc::new(
+        anthropic::protocol::ThinkingSignatureAuthority::load_or_create(&cache_dir),
+    );
+
+    let web_fetch_upstream = config
+        .web_fetch_upstream_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .and_then(|url| {
+            let api_key = config
+                .web_fetch_upstream_api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())?;
+            tracing::info!(
+                web_fetch_upstream_url = %url,
+                "已启用 web_fetch 服务端工具混合分流透传"
+            );
+            Some(anthropic::middleware::WebFetchUpstreamConfig {
+                base_url: url.trim_end_matches('/').to_string(),
+                api_key: api_key.to_string(),
+                proxy: proxy_config.clone(),
+                tls_backend: config.tls_backend,
+            })
+        });
+
     let anthropic_state = anthropic::middleware::AppState::new(
         config.extract_thinking,
         config.tool_compatibility_mode,
@@ -413,7 +441,12 @@ async fn main() {
     .with_cache_meter(Some(cache_meter.clone()))
     .with_trace_store(trace_store.clone())
     .with_custom_headers(Some(custom_headers_manager.clone()))
-    .with_refusal_fallback(Some(refusal_fallback_manager.clone()));
+    .with_refusal_fallback(Some(refusal_fallback_manager.clone()))
+    .with_thinking_sig_authority(thinking_sig_authority)
+    .with_anthropic_strict_compat(config.anthropic_strict_compat)
+    .with_anthropic_relay_compat(config.anthropic_relay_compat)
+    .with_rate_limit_header_profile(config.rate_limit_header_profile)
+    .with_web_fetch_upstream(web_fetch_upstream);
     let anthropic_app = anthropic::router::create_router_with_state(anthropic_state);
 
     // 构建 Admin API 路由（配置了非空 adminApiKey 时启用）
@@ -497,7 +530,13 @@ async fn main() {
     tracing::info!("Admin UI:");
     tracing::info!("  GET  /admin");
 
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    use axum::serve::ListenerExt;
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .unwrap()
+        .tap_io(|tcp_stream| {
+            let _ = tcp_stream.set_nodelay(true);
+        });
     // with_connect_info：把 TCP 对端地址注入请求扩展，直连部署下作为客户端 IP 的兜底
     let (stopping, stopped) = tokio::sync::oneshot::channel();
     let server = async move {

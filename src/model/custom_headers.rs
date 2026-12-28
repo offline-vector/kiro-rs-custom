@@ -28,20 +28,10 @@ fn default_true() -> bool {
     true
 }
 
-/// 默认配置的响应头列表（开箱即用支持 NewAPI / OneAPI 的 upstream_request_id 提取）
+/// 默认配置的响应头列表：默认不注入任何代理指纹响应头（如 X-Oneapi-Request-Id）。
+/// 如需向 OneAPI/NewAPI 暴露自定义头，仍可在 config.json 或 Admin UI 中手动添加。
 pub fn default_custom_headers() -> Vec<CustomHeaderRule> {
-    vec![
-        CustomHeaderRule {
-            key: "X-Oneapi-Request-Id".to_string(),
-            value: "{trace_id}".to_string(),
-            enabled: true,
-        },
-        CustomHeaderRule {
-            key: "X-Request-Id".to_string(),
-            value: "{trace_id}".to_string(),
-            enabled: true,
-        },
-    ]
+    Vec::new()
 }
 
 /// 响应头变量插值上下文
@@ -151,13 +141,7 @@ mod tests {
     #[test]
     fn test_default_custom_headers() {
         let defaults = default_custom_headers();
-        assert_eq!(defaults.len(), 2);
-        assert_eq!(defaults[0].key, "X-Oneapi-Request-Id");
-        assert_eq!(defaults[0].value, "{trace_id}");
-        assert!(defaults[0].enabled);
-        assert_eq!(defaults[1].key, "X-Request-Id");
-        assert_eq!(defaults[1].value, "{trace_id}");
-        assert!(defaults[1].enabled);
+        assert!(defaults.is_empty());
     }
 
     #[test]

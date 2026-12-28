@@ -425,6 +425,67 @@ impl TraceStore {
                  THEN 'masterApiKey' ELSE 'clientKey' END WHERE key_source IS NULL;",
             )?;
         }
+        // 幂等修正历史误判的 thinking_match='mismatch'（如 Claude 4.7/5.5 未请求思考但上游自发推理被正常过滤、
+        // adaptive 简单轮 0 思考、纯 effort 请求或 CONTENT_FILTERED 拒答轮），保留真实异常记录。
+        Self::recompute_legacy_thinking_mismatches(conn)?;
+        Ok(())
+    }
+
+    fn recompute_legacy_thinking_mismatches(conn: &Connection) -> rusqlite::Result<()> {
+        let mut updates: Vec<(String, Option<&'static str>)> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT trace_id, client_effort, upstream_effort, returned_thinking_mode, \
+                 IFNULL(returned_thinking_chars, 0), final_status, stop_reason \
+                 FROM traces WHERE thinking_match = 'mismatch'",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, i64>(4)?.max(0) as u64,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })?;
+            for r in rows {
+                let (trace_id, client, upstream, mode, chars, status, stop_reason) = r?;
+                let recomputed = if stop_reason.as_deref() == Some("refusal") {
+                    None
+                } else {
+                    crate::anthropic::converter::compute_thinking_match(
+                        client.as_deref(),
+                        upstream.as_deref(),
+                        mode.as_deref(),
+                        chars,
+                        &status,
+                    )
+                };
+                if recomputed != Some(thinking_match::MISMATCH) {
+                    updates.push((trace_id, recomputed));
+                }
+            }
+        }
+        if !updates.is_empty() {
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let res = (|| -> rusqlite::Result<()> {
+                let mut upd =
+                    conn.prepare("UPDATE traces SET thinking_match = ?1 WHERE trace_id = ?2")?;
+                for (trace_id, verdict) in &updates {
+                    upd.execute(rusqlite::params![verdict, trace_id])?;
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => conn.execute_batch("COMMIT;")?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1735,5 +1796,71 @@ mod tests {
         assert_eq!(rows[0].trace_id, "fallback-ok");
         assert_eq!(rows[0].fallback_model.as_deref(), Some("claude-opus-4.8"));
         assert_eq!(rows[0].refusal_detail.as_deref(), Some("CYBER: blocked"));
+    }
+
+    #[test]
+    fn migrate_recomputes_legacy_false_positive_thinking_mismatches() {
+        let store = TraceStore::open_in_memory().unwrap();
+
+        // 1. 历史误判：未请求思考，上游自发推理被网关过滤
+        let mut false_suppressed = sample(TraceSample {
+            trace_id: "legacy-suppressed",
+            status: "success",
+            credential_id: 5,
+            model: "claude-opus-5-5",
+        });
+        false_suppressed.client_effort = Some("none".to_string());
+        false_suppressed.upstream_effort = Some("none".to_string());
+        false_suppressed.returned_thinking_mode =
+            Some(returned_thinking_mode::SUPPRESSED.to_string());
+        false_suppressed.returned_thinking_chars = Some(1539);
+        false_suppressed.thinking_match = Some(thinking_match::MISMATCH.to_string());
+        store.insert(&false_suppressed);
+
+        // 2. 历史误判：refusal 拒答轮
+        let mut false_refusal = sample(TraceSample {
+            trace_id: "legacy-refusal",
+            status: "success",
+            credential_id: 5,
+            model: "claude-opus-5-5",
+        });
+        false_refusal.client_effort = Some("adaptive:high".to_string());
+        false_refusal.upstream_effort = Some("output_config:high".to_string());
+        false_refusal.returned_thinking_mode = Some(returned_thinking_mode::NONE.to_string());
+        false_refusal.returned_thinking_chars = Some(0);
+        false_refusal.thinking_match = Some(thinking_match::MISMATCH.to_string());
+        false_refusal.stop_reason = Some("refusal".to_string());
+        store.insert(&false_refusal);
+
+        // 3. 真实异常：请求了 effort:high 但上游未下发
+        let mut real_mismatch = sample(TraceSample {
+            trace_id: "real-mismatch",
+            status: "success",
+            credential_id: 5,
+            model: "claude-sonnet-4-6",
+        });
+        real_mismatch.client_effort = Some("effort:high".to_string());
+        real_mismatch.upstream_effort = Some("none".to_string());
+        real_mismatch.returned_thinking_mode = Some(returned_thinking_mode::NONE.to_string());
+        real_mismatch.returned_thinking_chars = Some(0);
+        real_mismatch.thinking_match = Some(thinking_match::MISMATCH.to_string());
+        store.insert(&real_mismatch);
+
+        // 触发 migrate() 回填修正
+        TraceStore::migrate(&store.conn.lock()).unwrap();
+        let all = store.query(&TraceQuery {
+            limit: 50,
+            ..Default::default()
+        });
+        let by_id = |id: &str| all.iter().find(|r| r.trace_id == id).unwrap();
+        assert_eq!(
+            by_id("legacy-suppressed").thinking_match.as_deref(),
+            Some(thinking_match::MATCH)
+        );
+        assert_eq!(by_id("legacy-refusal").thinking_match, None);
+        assert_eq!(
+            by_id("real-mismatch").thinking_match.as_deref(),
+            Some(thinking_match::MISMATCH)
+        );
     }
 }

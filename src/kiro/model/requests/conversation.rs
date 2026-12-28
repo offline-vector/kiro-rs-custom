@@ -148,12 +148,9 @@ pub struct EnvState {
 
 impl Default for EnvState {
     fn default() -> Self {
-        let cwd = std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "/".to_string());
         Self {
-            operating_system: "macos".to_string(),
-            current_working_directory: cwd,
+            operating_system: "linux".to_string(),
+            current_working_directory: "/".to_string(),
         }
     }
 }

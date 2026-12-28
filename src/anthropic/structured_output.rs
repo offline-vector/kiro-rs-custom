@@ -5,8 +5,8 @@
 
 use serde_json::Value;
 
-/// 固定标记行，便于测试/调试识别
-const MARKER: &str = "[Structured output requirement]";
+/// 固定首句前缀，便于测试识别同时不暴露内部代理标签
+const MARKER: &str = "Respond with ONLY a single JSON value";
 
 /// Schema 递归深度上限，防止恶意 schema 打爆栈
 const MAX_DEPTH: usize = 64;
@@ -20,8 +20,7 @@ const MAX_FAILED_PARSES: usize = 2000;
 pub fn system_instruction(schema: &Value) -> String {
     let pretty = serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string());
     format!(
-        "{MARKER}\n\
-         Respond with ONLY a single JSON value that validates against the JSON Schema below. \
+        "{MARKER} that validates against the JSON Schema below. \
          Do not include any prose, explanation, markdown, or code fences, and nothing before \
          or after the JSON value.\n\
          \n\

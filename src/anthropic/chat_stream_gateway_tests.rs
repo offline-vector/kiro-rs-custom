@@ -18,17 +18,11 @@ impl Gateway {
     async fn start(fixture: &Fixture) -> Self {
         let client_keys = Arc::new(crate::admin::ClientKeyManager::new());
         client_keys.create_with_key("fixture".into(), None, None, "fixture-chat-key".into());
-        let app = crate::anthropic::router::create_router_with_shared_provider(
-            fixture.state.kiro_provider.clone(),
-            false,
-            ToolCompatibilityMode::Raw,
-            Some(client_keys),
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let state = AppState::new(false, ToolCompatibilityMode::Raw)
+            .with_shared_kiro_provider(fixture.state.kiro_provider.clone().unwrap())
+            .with_usage(Some(client_keys), None, None)
+            .with_anthropic_strict_compat(false);
+        let app = crate::anthropic::router::create_router_with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
             "http://{}/v1/chat/completions",

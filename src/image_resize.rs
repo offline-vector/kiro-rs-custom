@@ -199,18 +199,19 @@ fn peek_dimensions(format: &str, data_base64: &str) -> Option<(u32, u32)> {
     reader.into_dimensions().ok()
 }
 
-/// Anthropic 图片 token 公式的长边上限：超过则按比例缩到该长边再计 token，
-/// 与上游实际计费一致（大图会被下采样到 ~1568px 长边）。
+/// Anthropic 图片 token 公式的长边上限（1568px）与总像素上限（~1.15 MP，1:1 约 1092×1092 -> ~1,590 tokens）。
 const IMAGE_TOKEN_MAX_LONG_SIDE: u32 = 1568;
+const IMAGE_TOKEN_MAX_PIXELS: f64 = 1_192_464.0;
 /// 每个图片 token 覆盖的像素数：tokens ≈ (w×h) / 750。
 const IMAGE_TOKEN_PIXELS_PER_TOKEN: f64 = 750.0;
 /// 头部解析失败时的保底 token 数（避免把图片当 0 token，破坏 cache 口径精度）。
 const IMAGE_TOKEN_FALLBACK: u32 = 1_600;
 
-/// 估算单张图片的输入 token，对齐 Anthropic 计费口径 `tokens ≈ (w×h)/750`。
+/// 估算单张图片的输入 token，对齐 Anthropic 官方 Vision 计费口径：
+/// 先按 `min(1.0, 1568 / max(w, h), sqrt(1_192_464 / (w * h)))` 等比下采样，再按 `(w×h)/750` 计费
+/// （1:1 超大图封顶 1092×1092 -> ~1,590 tokens；宽屏长边封顶 1568px）。
 ///
-/// 只读图片头拿宽高（<1ms，不解码像素）；超过长边上限时按等比缩放后的尺寸计算
-/// （与上游对大图下采样后再计费一致）。头部无法解析时退回固定保底值，确保图片
+/// 只读图片头拿宽高（<1ms，不解码像素）；头部无法解析时退回固定保底值，确保图片
 /// 始终贡献非零 token —— 这对 prompt cache 的 creation/read 数值精度至关重要。
 ///
 /// `media_type` 形如 "image/png"；`data_base64` 是原始 base64 数据。
@@ -222,16 +223,15 @@ pub fn estimate_image_tokens(media_type: &str, data_base64: &str) -> u32 {
     if w == 0 || h == 0 {
         return IMAGE_TOKEN_FALLBACK;
     }
-    // 等比缩放到长边上限内（仅用于计 token，不改变实际图片）。
-    let (mut fw, mut fh) = (w as f64, h as f64);
+    let (fw, fh) = (w as f64, h as f64);
     let long = fw.max(fh);
-    let cap = IMAGE_TOKEN_MAX_LONG_SIDE as f64;
-    if long > cap {
-        let scale = cap / long;
-        fw *= scale;
-        fh *= scale;
-    }
-    let tokens = (fw * fh / IMAGE_TOKEN_PIXELS_PER_TOKEN).round() as u32;
+    let area = fw * fh;
+    let long_scale = (IMAGE_TOKEN_MAX_LONG_SIDE as f64) / long;
+    let area_scale = (IMAGE_TOKEN_MAX_PIXELS / area).sqrt();
+    let scale = 1.0_f64.min(long_scale).min(area_scale);
+    let scaled_w = (fw * scale).round().max(1.0);
+    let scaled_h = (fh * scale).round().max(1.0);
+    let tokens = (scaled_w * scaled_h / IMAGE_TOKEN_PIXELS_PER_TOKEN).round() as u32;
     tokens.max(1)
 }
 
@@ -375,11 +375,17 @@ mod tests {
 
     #[test]
     fn estimate_image_tokens_caps_oversized() {
-        // 超大图（3000×3000）按长边 1568 等比缩放后再计：1568²/750 ≈ 3277。
+        // 超大 1:1 方图（3000×3000）受 Anthropic ~1.15 MP 像素面积上限约束，缩至 1092×1092 -> 1590 token。
         let img = make_png(3000, 3000);
         let tokens = estimate_image_tokens("image/png", &img);
-        let expected = (1568.0_f64 * 1568.0 / 750.0).round() as u32;
-        assert_eq!(tokens, expected, "超大图应缩到长边上限后计 token");
+        let expected = (1092.0_f64 * 1092.0 / 750.0).round() as u32;
+        assert_eq!(tokens, expected, "超大 1:1 图应受 1.15 MP 像素封顶约束 (~1590 token)");
+        assert!(tokens <= 1600);
+
+        // 超宽图（4000×1000）受 1568px 长边上限约束：1568×392 / 750 ≈ 820 token。
+        let wide = make_png(4000, 1000);
+        let wide_tokens = estimate_image_tokens("image/png", &wide);
+        assert!((810..=830).contains(&wide_tokens), "wide_tokens={wide_tokens}");
     }
 
     #[test]

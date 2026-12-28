@@ -44,62 +44,61 @@ fn get_config() -> Option<&'static CountTokensConfig> {
     COUNT_TOKENS_CONFIG.get()
 }
 
-/// 判断字符是否为非西文字符
-///
-/// 西文字符包括：
-/// - ASCII 字符 (U+0000..U+007F)
-/// - 拉丁字母扩展 (U+0080..U+024F)
-/// - 拉丁字母扩展附加 (U+1E00..U+1EFF)
-///
-/// 返回 true 表示该字符是非西文字符（如中文、日文、韩文、阿拉伯文等）
-fn is_non_western_char(c: char) -> bool {
-    !matches!(c,
-        // 基本 ASCII
-        '\u{0000}'..='\u{007F}' |
-        // 拉丁字母扩展-A (Latin Extended-A)
-        '\u{0080}'..='\u{00FF}' |
-        // 拉丁字母扩展-B (Latin Extended-B)
-        '\u{0100}'..='\u{024F}' |
-        // 拉丁字母扩展附加 (Latin Extended Additional)
-        '\u{1E00}'..='\u{1EFF}' |
-        // 拉丁字母扩展-C/D/E
-        '\u{2C60}'..='\u{2C7F}' |
-        '\u{A720}'..='\u{A7FF}' |
-        '\u{AB30}'..='\u{AB6F}'
+/// 判断字符是否为 CJK / 东亚宽字符（Claude 65k BPE 相对 cl100k_base 平均多约 0.18 token/字）
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3000}'..='\u{303F}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF00}'..='\u{FFEF}'
     )
 }
 
-/// 计算文本的 token 数量
-///
-/// # 计算规则
-/// - 非西文字符：每个计 4.5 个字符单位
-/// - 西文字符：每个计 1 个字符单位
-/// - 4 个字符单位 = 1 token（四舍五入）
-/// ```
-pub fn count_tokens(text: &str) -> u64 {
-    // println!("text: {}", text);
+/// Claude Opus 4.7+ 与 Claude 5.x 系列采用新一代细粒度分词器（官方实测相对旧词表 / cl100k_base 约 ×1.35）。
+pub(crate) fn model_uses_v2_tokenizer(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("opus-4-7")
+        || lower.contains("opus-4.7")
+        || lower.contains("opus-5")
+        || lower.contains("sonnet-5")
+        || lower.contains("haiku-5")
+        || lower.contains("fable-5")
+        || lower.contains("mythos-5")
+        || lower.contains("claude-5")
+}
 
-    let char_units: f64 = text
-        .chars()
-        .map(|c| if is_non_western_char(c) { 4.0 } else { 1.0 })
-        .sum();
+/// 按模型代际校准的 BPE token 计数（Claude 4.7/5.x ~1.35× cl100k_base，其余 ~1.12× cl100k_base）。
+pub fn count_tokens_for_model(model: &str, text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
 
-    let tokens = char_units / 4.0;
+    let bpe = tiktoken_rs::cl100k_base_singleton();
+    let raw = bpe.encode_ordinary(text).len() as u64;
+    if raw < 4 {
+        return raw;
+    }
 
-    let acc_token = if tokens < 100.0 {
-        tokens * 1.5
-    } else if tokens < 200.0 {
-        tokens * 1.3
-    } else if tokens < 300.0 {
-        tokens * 1.25
-    } else if tokens < 800.0 {
-        tokens * 1.2
+    let cjk_chars = text.chars().filter(|&c| is_cjk_char(c)).count() as u64;
+    if model_uses_v2_tokenizer(model) {
+        ((raw.saturating_mul(135) + 50) / 100)
+            .saturating_add((cjk_chars.saturating_mul(24) + 50) / 100)
     } else {
-        tokens * 1.0
-    } as u64;
+        ((raw.saturating_mul(112) + 50) / 100)
+            .saturating_add((cjk_chars.saturating_mul(18) + 50) / 100)
+    }
+}
 
-    // println!("tokens: {}, acc_tokens: {}", tokens, acc_token);
-    acc_token
+/// 计算文本的 token 数量（基于 `cl100k_base` 真实 BPE 分词并按 Claude 65k 词表比例校准）
+///
+/// 相比字符除法启发式，真实 BPE 天然还原高熵随机串（Base64/Hex/UUID）、重复字符压缩、
+/// 代码缩进、JSON 标点与中文 UTF-8 字节回退特征，与 Anthropic 官方 `count_tokens` 误差在 ~3–8% 内。
+pub fn count_tokens(text: &str) -> u64 {
+    count_tokens_for_model("", text)
 }
 
 /// 估算请求的输入 tokens（借用版本，本地计算零深拷贝）
@@ -141,8 +140,8 @@ pub(crate) fn count_all_tokens_ref(
         }
     }
 
-    // 本地计算（零深拷贝）
-    count_all_tokens_local_ref(system, messages, tools)
+    // 本地计算（零深拷贝，按模型代际匹配分词器倍率）
+    count_all_tokens_local_ref_for_model(model, system, messages, tools)
 }
 
 /// 估算请求的输入 tokens
@@ -170,11 +169,14 @@ async fn call_remote_count_tokens(
 
     // 构建请求体
     let request = CountTokensRequest {
-        model: model, // 模型名称用于 token 计算
+        model,
         messages: messages.clone(),
         system: system.clone(),
         tools: tools.clone(),
+        tool_choice: None,
+        thinking: None,
         output_config: None,
+        extra_fields: Default::default(),
     };
 
     // 构建请求
@@ -189,9 +191,10 @@ async fn call_remote_count_tokens(
         }
     }
 
-    // 发送请求
+    // 发送请求（附带标准 anthropic-version 以直接兼容官方 https://api.anthropic.com/v1/messages/count_tokens）
     let response = req_builder
         .header("Content-Type", "application/json")
+        .header("anthropic-version", "2023-06-01")
         .json(&request)
         .send()
         .await?;
@@ -204,76 +207,233 @@ async fn call_remote_count_tokens(
     Ok(result.input_tokens as u64)
 }
 
-/// 本地计算请求的输入 tokens
-/// 本地估算时单张图片的 token 数：取 Anthropic 文档给出的单图上限（约 1600）。
+/// 本地估算时单张图片无法解析尺寸时的保底 token 数（对齐 Anthropic 文档上限约 1600）。
 const IMAGE_TOKEN_ESTIMATE: u64 = 1600;
 
-/// 本地估算单个内容块的 token（M4）：text、thinking、tool_use 名称和入参、
-/// tool_result 内容（字符串或块数组，递归）、图片。
-fn count_content_block_tokens(item: &serde_json::Value) -> u64 {
+/// 估算单个 `type: "document"` 内容块的 token 数。
+fn count_document_block_tokens_for_model(model: &str, item: &serde_json::Value) -> u64 {
+    let Some(source) = item.get("source") else {
+        return 8;
+    };
+    match source.get("type").and_then(|v| v.as_str()) {
+        Some("text") => source
+            .get("data")
+            .and_then(|v| v.as_str())
+            .map(|s| count_tokens_for_model(model, s))
+            .unwrap_or(0)
+            + 4,
+        Some("content") => match source.get("content") {
+            Some(serde_json::Value::Array(blocks)) => {
+                blocks
+                    .iter()
+                    .map(|b| count_content_block_tokens_for_model(model, b))
+                    .sum::<u64>()
+                    + 4
+            }
+            Some(serde_json::Value::String(s)) => count_tokens_for_model(model, s) + 4,
+            _ => 4,
+        },
+        Some("base64") => {
+            let media_type = source
+                .get("media_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let data = source.get("data").and_then(|v| v.as_str()).unwrap_or("");
+            use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+            if let Ok(raw) = BASE64.decode(data.as_bytes()) {
+                if media_type.eq_ignore_ascii_case("application/pdf") {
+                    let pages = crate::anthropic::protocol::count_pdf_pages_best_effort(&raw) as u64;
+                    let text_tokens = crate::anthropic::protocol::extract_pdf_text_best_effort(&raw)
+                        .map(|extracted| count_tokens_for_model(model, &extracted))
+                        .unwrap_or(0);
+                    // Anthropic bills each PDF page as a rendered page image (~1,500-1,600 vision tokens)
+                    // plus the extracted page text layer.
+                    return pages
+                        .saturating_mul(1568)
+                        .saturating_add(text_tokens)
+                        .saturating_add(12);
+                }
+                if let Ok(text) = String::from_utf8(raw) {
+                    return count_tokens_for_model(model, &text) + 4;
+                }
+            }
+            ((data.len() as u64) / 256).clamp(32, 1600)
+        }
+        _ => 16,
+    }
+}
+
+/// 本地估算单个内容块的 token：text、thinking、redacted_thinking、tool_use 名称和入参、
+/// tool_result 内容（字符串或块数组，递归）、图片（按真实宽高 `(w*h)/750`）、文档。
+pub(crate) fn count_content_block_tokens_for_model(model: &str, item: &serde_json::Value) -> u64 {
     match item.get("type").and_then(|v| v.as_str()) {
-        Some("tool_use") => {
+        Some("tool_use") | Some("server_tool_use") => {
             let name = item.get("name").and_then(|v| v.as_str()).unwrap_or_default();
             let input = item.get("input").map(|v| v.to_string()).unwrap_or_default();
-            count_tokens(name) + count_tokens(&input)
+            4 + count_tokens_for_model(model, name) + count_tokens_for_model(model, &input)
         }
-        Some("tool_result") => match item.get("content") {
-            Some(serde_json::Value::String(s)) => count_tokens(s),
-            Some(serde_json::Value::Array(blocks)) => {
-                blocks.iter().map(count_content_block_tokens).sum()
+        Some("tool_result") => {
+            let inner = match item.get("content") {
+                Some(serde_json::Value::String(s)) => count_tokens_for_model(model, s),
+                Some(serde_json::Value::Array(blocks)) => blocks
+                    .iter()
+                    .map(|b| count_content_block_tokens_for_model(model, b))
+                    .sum(),
+                _ => 0,
+            };
+            3 + inner
+        }
+        Some("thinking") => {
+            let thinking_text = item.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
+            let signature = item.get("signature").and_then(|v| v.as_str());
+            crate::anthropic::protocol::count_replayed_thinking_block_tokens(
+                model,
+                thinking_text,
+                signature,
+            )
+        }
+        Some("redacted_thinking") => 8,
+        Some("image") => {
+            if let Some(source) = item.get("source") {
+                if source.get("type").and_then(|v| v.as_str()) == Some("base64") {
+                    if let (Some(mt), Some(data)) = (
+                        source.get("media_type").and_then(|v| v.as_str()),
+                        source.get("data").and_then(|v| v.as_str()),
+                    ) {
+                        return u64::from(crate::image_resize::estimate_image_tokens(mt, data));
+                    }
+                }
             }
-            _ => 0,
-        },
-        Some("thinking") => item
-            .get("thinking")
-            .and_then(|v| v.as_str())
-            .map(count_tokens)
-            .unwrap_or(0),
-        Some("image") => IMAGE_TOKEN_ESTIMATE,
+            IMAGE_TOKEN_ESTIMATE
+        }
+        Some("document") => count_document_block_tokens_for_model(model, item),
         _ => item
             .get("text")
             .and_then(|v| v.as_str())
-            .map(count_tokens)
+            .map(|s| count_tokens_for_model(model, s))
             .unwrap_or(0),
     }
 }
 
-fn count_all_tokens_local_ref(
+pub(crate) fn count_content_block_tokens(item: &serde_json::Value) -> u64 {
+    count_content_block_tokens_for_model("", item)
+}
+
+/// 单个消息内容的 token 数（不含外层消息 framing），支持按回合保留策略过滤已结束旧回合的 thinking 块。
+pub(crate) fn count_message_content_tokens_with_thinking_policy(
+    model: &str,
+    msg: &Message,
+    keep_thinking: bool,
+) -> u64 {
+    if let serde_json::Value::String(s) = &msg.content {
+        count_tokens_for_model(model, s)
+    } else if let serde_json::Value::Array(arr) = &msg.content {
+        arr.iter()
+            .filter(|b| {
+                keep_thinking
+                    || !matches!(
+                        b.get("type").and_then(|v| v.as_str()),
+                        Some("thinking" | "redacted_thinking")
+                    )
+            })
+            .map(|b| count_content_block_tokens_for_model(model, b))
+            .sum()
+    } else {
+        0
+    }
+}
+
+/// 单个消息内容的 token 数（不含外层消息 framing）。
+#[allow(dead_code)]
+pub(crate) fn count_message_content_tokens_for_model(model: &str, msg: &Message) -> u64 {
+    count_message_content_tokens_with_thinking_policy(model, msg, true)
+}
+
+/// 单个工具定义的 token 数（含 JSON schema 序列化与字段框架开销）。
+pub(crate) fn count_tool_tokens_for_model(model: &str, tool: &Tool) -> u64 {
+    let input_schema_json = serde_json::to_string(&tool.input_schema).unwrap_or_default();
+    16 + count_tokens_for_model(model, &tool.name)
+        + count_tokens_for_model(model, &tool.description)
+        + count_tokens_for_model(model, &input_schema_json)
+}
+
+#[allow(dead_code)]
+pub(crate) fn count_tool_tokens(tool: &Tool) -> u64 {
+    count_tool_tokens_for_model("", tool)
+}
+
+/// 会话级基础框架开销（对齐 Anthropic `count_tokens` 对 `"Hi"` 返回 ~8 tokens、
+/// 且携带工具定义时注入 ~346 token 系统工具指令的官方计费行为）。
+pub(crate) const CONVERSATION_BASE_FRAMING_TOKENS: u64 = 4;
+pub(crate) const SYSTEM_FRAMING_TOKENS: u64 = 3;
+pub(crate) const MESSAGE_FRAMING_TOKENS: u64 = 3;
+pub(crate) const TOOLS_BASE_FRAMING_TOKENS: u64 = 346;
+
+pub(crate) fn count_all_tokens_local_ref_for_model(
+    model: &str,
     system: Option<&[SystemMessage]>,
     messages: &[Message],
     tools: Option<&[Tool]>,
 ) -> u64 {
-    let mut total = 0;
+    let mut total: u64 = CONVERSATION_BASE_FRAMING_TOKENS;
 
-    // 系统消息
-    if let Some(system) = system {
-        for msg in system {
-            total += count_tokens(&msg.text);
-        }
-    }
-
-    // 用户消息
-    for msg in messages {
-        if let serde_json::Value::String(s) = &msg.content {
-            total += count_tokens(s);
-        } else if let serde_json::Value::Array(arr) = &msg.content {
-            for item in arr {
-                total += count_content_block_tokens(item);
+    // 工具定义
+    if let Some(tools) = tools {
+        if !tools.is_empty() {
+            total += TOOLS_BASE_FRAMING_TOKENS;
+            for tool in tools {
+                total += count_tool_tokens_for_model(model, tool);
             }
         }
     }
 
-    // 工具定义
-    if let Some(tools) = tools {
-        for tool in tools {
-            total += count_tokens(&tool.name);
-            total += count_tokens(&tool.description);
-            let input_schema_json = serde_json::to_string(&tool.input_schema).unwrap_or_default();
-            total += count_tokens(&input_schema_json);
+    // 系统消息
+    if let Some(system) = system {
+        if !system.is_empty() {
+            total += SYSTEM_FRAMING_TOKENS;
+            for msg in system {
+                total += count_tokens_for_model(model, &msg.text);
+            }
         }
     }
 
+    let canonical = if model.trim().is_empty() {
+        String::new()
+    } else {
+        crate::anthropic::protocol::canonical_anthropic_model_id(model)
+    };
+    let keeps_all_thinking = canonical.is_empty()
+        || crate::anthropic::converter::model_keeps_prior_thinking(&canonical);
+    let finished_turns = if keeps_all_thinking {
+        0
+    } else {
+        crate::anthropic::converter::finished_assistant_turns(messages)
+    };
+    let mut assistant_ordinal = 0usize;
+
+    // 对话消息
+    for msg in messages {
+        let keep_thinking = if msg.role == "assistant" {
+            let keep = keeps_all_thinking || assistant_ordinal >= finished_turns;
+            assistant_ordinal += 1;
+            keep
+        } else {
+            true
+        };
+        total += MESSAGE_FRAMING_TOKENS
+            + count_message_content_tokens_with_thinking_policy(model, msg, keep_thinking);
+    }
+
     total.max(1)
+}
+
+#[allow(dead_code)]
+pub(crate) fn count_all_tokens_local_ref(
+    system: Option<&[SystemMessage]>,
+    messages: &[Message],
+    tools: Option<&[Tool]>,
+) -> u64 {
+    count_all_tokens_local_ref_for_model("", system, messages, tools)
 }
 
 #[cfg(test)]
@@ -285,30 +445,65 @@ fn count_all_tokens_local(
     count_all_tokens_local_ref(system.as_deref(), &messages, tools.as_deref())
 }
 
-/// 估算输出 tokens
-pub(crate) fn estimate_output_tokens(content: &[serde_json::Value]) -> i32 {
+/// Anthropic 官方解码器在自然完成一轮助手回复（`stop_reason != "max_tokens"`）时计入的
+/// 对话模板结束/控制帧开销（实测官方 1P 直连：`"ok"→4`、`"yes"→4`、`"hello"→4`、
+/// `"hello world"→5`、`"你好"→4`、`10 words` 4.6→13 / 5.5→16、`effort=max` `"ok"` `24+1+3=28`，
+/// 而命中 `max_tokens` 截断时不产生该结束帧开销）。
+pub(crate) const ASSISTANT_TURN_FRAMING_TOKENS: i32 = 3;
+
+/// 按模型代际估算输出 tokens
+pub(crate) fn estimate_output_tokens_for_model(model: &str, content: &[serde_json::Value]) -> i32 {
     let mut total = 0;
 
     for block in content {
         if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
-            total += count_tokens(text) as i32;
+            total += count_tokens_for_model(model, text) as i32;
         }
         if let Some(thinking) = block.get("thinking").and_then(|v| v.as_str()) {
-            total += count_tokens(thinking) as i32;
+            total += count_tokens_for_model(model, thinking) as i32;
         }
         if block.get("type").and_then(|v| v.as_str()) == Some("redacted_thinking") {
             total += 8;
         }
         if block.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
-            // 工具调用开销
+            // 工具调用名称、框架与入参 JSON 开销
+            total += 6;
+            if let Some(name) = block.get("name").and_then(|v| v.as_str()) {
+                total += count_tokens_for_model(model, name) as i32;
+            }
             if let Some(input) = block.get("input") {
                 let input_str = serde_json::to_string(input).unwrap_or_default();
-                total += count_tokens(&input_str) as i32;
+                total += count_tokens_for_model(model, &input_str) as i32;
             }
         }
     }
 
     total.max(1)
+}
+
+/// 按模型代际估算响应内容块中的思考 tokens（仅统计 `thinking` 与 `redacted_thinking` 块，
+/// 与 `estimate_output_tokens_for_model` 使用同一套计数口径，保证 `thinking_tokens <= output_tokens`）。
+pub(crate) fn estimate_thinking_output_tokens_for_model(
+    model: &str,
+    content: &[serde_json::Value],
+) -> i32 {
+    let mut total = 0i32;
+
+    for block in content {
+        if let Some(thinking) = block.get("thinking").and_then(|v| v.as_str()) {
+            total = total.saturating_add(count_tokens_for_model(model, thinking) as i32);
+        }
+        if block.get("type").and_then(|v| v.as_str()) == Some("redacted_thinking") {
+            total = total.saturating_add(8);
+        }
+    }
+
+    total.max(0)
+}
+
+/// 估算输出 tokens
+pub(crate) fn estimate_output_tokens(content: &[serde_json::Value]) -> i32 {
+    estimate_output_tokens_for_model("", content)
 }
 
 /// 从 contextUsage 换算出的上下文总量里扣掉本轮输出，得到真正的 input 口径。
@@ -409,5 +604,109 @@ mod tests {
         let total = count_all_tokens_local(None, messages, None);
         let floor = count_tokens("hi") + count_tokens(&code) + count_tokens(&output) + IMAGE_TOKEN_ESTIMATE;
         assert!(total >= floor, "total={total} floor={floor}");
+    }
+
+    #[test]
+    fn bpe_tokenizer_distinguishes_entropy_and_counts_official_tool_framing() {
+        // Real BPE must compress repeated characters heavily while splitting high-entropy Base64/hex.
+        let high_entropy = "EqoBCkYICxgCKkB3a9KpLmN2vQxR8sT1uV4wX7yZ0aB3cD6eF9gH2iJ5kL8mN1oP4qR7sT0uV3wX6yZ9aB2cD5eF8gH1iJ4kL7mN0aB3cD6eF9gH2iJ5kL8mN1oP4qR7sT0uV3wX6yZ9aB2cD5eF8gH1iJ4kL7mN0xY9zQ8wR7tV6uK5jM4nP3bC2dF1gH0==";
+        let repeated = "a".repeat(high_entropy.len());
+        assert_eq!(repeated.len(), high_entropy.len());
+        let rep_toks = count_tokens(&repeated);
+        let ent_toks = count_tokens(high_entropy);
+        assert!(
+            ent_toks > rep_toks * 3,
+            "BPE must separate random Base64 ({ent_toks}) from repeated chars ({rep_toks})"
+        );
+
+        // "Hi" total input tokens matches Anthropic's ~8 tokens baseline.
+        let hi_msgs: Vec<Message> =
+            serde_json::from_value(json!([{"role": "user", "content": "Hi"}])).unwrap();
+        assert_eq!(count_all_tokens_local(None, hi_msgs.clone(), None), 8);
+
+        // Tools include Anthropic's +346 base tool system overhead.
+        let tools: Vec<Tool> = serde_json::from_value(json!([{
+            "name": "get_weather",
+            "description": "Fetch weather",
+            "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+        }]))
+        .unwrap();
+        let with_tools = count_all_tokens_local(None, hi_msgs, Some(tools));
+        assert!(with_tools >= 370, "expected >= 370 with official tool framing, got {with_tools}");
+
+        // v2 tokenizer (Opus 4.7+/5.x) scales ~1.20x above v1 (Sonnet 4.6) on identical text.
+        let sample_en = "In distributed consensus protocols such as Raft and Multi-Paxos, leader election relies on randomized timeouts and monotonic term numbers to avoid split-brain votes. Meanwhile, write-ahead logs flush committed entries before replying to client RPCs.".repeat(3);
+        let en_46 = count_tokens_for_model("claude-sonnet-4-6", &sample_en);
+        let en_55 = count_tokens_for_model("claude-opus-5-5", &sample_en);
+        assert!(en_55 > en_46 + 20, "expected v2 EN ({en_55}) > v1 EN ({en_46})");
+    }
+
+    #[test]
+    fn omitted_thinking_signature_tokens_are_counted_in_turn2_input_tokens() {
+        use std::sync::Arc;
+        use crate::anthropic::protocol::{
+            ThinkingSignatureAuthority, register_global_thinking_sig_authority,
+        };
+
+        let auth = Arc::new(ThinkingSignatureAuthority::new_ephemeral());
+        register_global_thinking_sig_authority(&auth);
+
+        let sig = auth.sign_thinking_with_raw_and_native_tokens(
+            "",
+            "summary text",
+            None,
+            Some(317),
+            "claude-opus-5-5",
+        );
+
+        let without_thinking: Vec<Message> = serde_json::from_value(json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+            {"role": "user", "content": "next"}
+        ]))
+        .unwrap();
+        let with_omitted_thinking: Vec<Message> = serde_json::from_value(json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "", "signature": sig},
+                {"type": "text", "text": "ok"}
+            ]},
+            {"role": "user", "content": "next"}
+        ]))
+        .unwrap();
+        let with_decoy_thinking: Vec<Message> = serde_json::from_value(json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "decoy display summary ".repeat(40), "signature": sig},
+                {"type": "text", "text": "ok"}
+            ]},
+            {"role": "user", "content": "next"}
+        ]))
+        .unwrap();
+
+        for m in ["claude-opus-5-5", "claude-sonnet-5-5"] {
+            let base = count_all_tokens_local_ref_for_model(m, None, &without_thinking, None);
+            let with_th =
+                count_all_tokens_local_ref_for_model(m, None, &with_omitted_thinking, None);
+            let with_decoy =
+                count_all_tokens_local_ref_for_model(m, None, &with_decoy_thinking, None);
+            assert_eq!(with_th - base, 317, "model={m}");
+            assert_eq!(with_decoy - base, 317, "model={m} must bill sealed signature tokens, not decoy text");
+        }
+
+        // Legacy 4.5 strips finished-turn thinking blocks from input token billing.
+        let base_45 = count_all_tokens_local_ref_for_model(
+            "claude-sonnet-4-5-20250929",
+            None,
+            &without_thinking,
+            None,
+        );
+        let with_th_45 = count_all_tokens_local_ref_for_model(
+            "claude-sonnet-4-5-20250929",
+            None,
+            &with_omitted_thinking,
+            None,
+        );
+        assert_eq!(with_th_45, base_45);
     }
 }

@@ -158,7 +158,9 @@ pub async fn post_chat_completions(
         .as_ref()
         .map(|mgr| mgr.get_active_header_names())
         .unwrap_or_default();
-    configured_names.push(header::HeaderName::from_static("x-oneapi-request-id"));
+    if !state.anthropic_strict_compat {
+        configured_names.push(header::HeaderName::from_static("x-oneapi-request-id"));
+    }
     configured_names.push(header::HeaderName::from_static("x-request-id"));
 
     let trace_headers: Vec<(header::HeaderName, header::HeaderValue)> = inner
@@ -417,12 +419,14 @@ fn openai_to_anthropic(
         .filter(|e| !e.trim().is_empty())
         .map(|effort| OutputConfig {
             effort,
+            effort_explicit: true,
             format: None,
         });
 
     Ok(MessagesRequest {
         model: req.model,
         max_tokens,
+        max_tokens_explicit: true,
         messages,
         stream: req.stream,
         system: if system.is_empty() {
@@ -436,6 +440,7 @@ fn openai_to_anthropic(
         output_config,
         metadata,
         cache_control: top_cache_control,
+        ..Default::default()
     })
 }
 
@@ -580,6 +585,8 @@ pub(super) fn convert_tools(tools: &[Value]) -> Vec<Tool> {
             description,
             input_schema,
             max_uses: None,
+            allowed_domains: None,
+            blocked_domains: None,
             cache_control,
         });
     }

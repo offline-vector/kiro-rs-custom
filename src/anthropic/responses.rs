@@ -450,6 +450,8 @@ fn responses_to_anthropic(
                 description: "Placeholder tool; never call this.".to_string(),
                 input_schema: Default::default(),
                 max_uses: None,
+                allowed_domains: None,
+                blocked_domains: None,
                 cache_control: None,
             });
             tool_list.push(native_web_search_tool());
@@ -488,6 +490,7 @@ fn responses_to_anthropic(
         .filter(|e| !e.trim().is_empty())
         .map(|effort| OutputConfig {
             effort,
+            effort_explicit: true,
             format: None,
         });
     let thinking = req.reasoning.and_then(|reasoning| {
@@ -497,6 +500,8 @@ fn responses_to_anthropic(
             .map(|_| Thinking {
                 thinking_type: "enabled".to_string(),
                 budget_tokens: 20_000,
+                raw_budget_tokens: Some(20_000),
+                display: None,
             })
     });
 
@@ -504,6 +509,7 @@ fn responses_to_anthropic(
         MessagesRequest {
             model: req.model,
             max_tokens,
+            max_tokens_explicit: true,
             messages,
             stream: req.stream,
             system: if system.is_empty() {
@@ -517,6 +523,7 @@ fn responses_to_anthropic(
             output_config,
             metadata,
             cache_control,
+            ..Default::default()
         },
         tool_kinds,
     ))
@@ -530,6 +537,8 @@ fn native_web_search_tool() -> Tool {
         description: String::new(),
         input_schema: Default::default(),
         max_uses: Some(5),
+        allowed_domains: None,
+        blocked_domains: None,
         cache_control: None,
     }
 }
@@ -596,6 +605,8 @@ fn convert_responses_tools(
                     description,
                     input_schema,
                     max_uses: None,
+                    allowed_domains: None,
+                    blocked_domains: None,
                     cache_control: None,
                 });
             }
@@ -653,6 +664,8 @@ fn convert_responses_tools(
                     description,
                     input_schema,
                     max_uses: None,
+                    allowed_domains: None,
+                    blocked_domains: None,
                     cache_control: None,
                 });
             }

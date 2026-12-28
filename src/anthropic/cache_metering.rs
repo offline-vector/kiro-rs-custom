@@ -97,6 +97,10 @@ fn default_entry_ttl() -> i64 {
 pub struct CacheUsage {
     pub policy: Option<super::cache_policy::CachePolicy>,
     pub one_hour: bool,
+    /// 本次新写入缓存中 1h TTL 段的估算 token（用于拆分 ephemeral_1h_input_tokens）
+    pub creation_1h_est: i32,
+    /// 本次新写入缓存中 5m TTL 段的估算 token（用于拆分 ephemeral_5m_input_tokens）
+    pub creation_5m_est: i32,
     /// Stable random seed for this request's optional percentage jitter.
     pub jitter_seed: u64,
     /// 缓存读取 token（estimate 口径，最深命中段累计）。
@@ -155,10 +159,40 @@ impl CacheUsage {
         (uncached_tail, cache_creation, cache_read)
     }
 
-    pub fn attach_creation_details(&self, usage: &mut serde_json::Value, creation: i32) {
-        if self.policy.is_some() {
-            usage["cache_creation"] = super::cache_policy::creation_details(creation, self.one_hour);
+    /// 将 `cache_creation_input_tokens` 拆分为 `(ephemeral_5m_input_tokens, ephemeral_1h_input_tokens)`。
+    pub fn split_creation_ttls(&self, creation: i32) -> (i32, i32) {
+        let creation = creation.max(0);
+        if creation == 0 {
+            return (0, 0);
         }
+        if self.policy.is_some() {
+            return if self.one_hour {
+                (0, creation)
+            } else {
+                (creation, 0)
+            };
+        }
+        let est_1h = self.creation_1h_est.max(0);
+        let est_5m = self.creation_5m_est.max(0);
+        let est_total = est_1h.saturating_add(est_5m);
+        if est_total > 0 {
+            let e1 = ((creation as f64) * (est_1h as f64 / est_total as f64))
+                .round()
+                .clamp(0.0, creation as f64) as i32;
+            (creation - e1, e1)
+        } else if self.one_hour {
+            (0, creation)
+        } else {
+            (creation, 0)
+        }
+    }
+
+    pub fn attach_creation_details(&self, usage: &mut serde_json::Value, creation: i32) {
+        let (e5, e1) = self.split_creation_ttls(creation);
+        usage["cache_creation"] = serde_json::json!({
+            "ephemeral_5m_input_tokens": e5,
+            "ephemeral_1h_input_tokens": e1,
+        });
     }
 
     /// Fixed mode also reclassifies real provider input, without changing its total.
@@ -477,6 +511,8 @@ pub struct CacheMeter {
     capacity: usize,
     /// miss 归因开关，构造后不变
     miss_diagnostics: bool,
+    /// 是否强制校验 Anthropic 按模型区分的最小可缓存 token 门槛（1024 / 2048 / 4096）
+    enforce_min_tokens: bool,
     /// 落盘间隔（秒），构造后不变
     flush_interval_secs: u64,
     policy: parking_lot::RwLock<super::cache_policy::CachePolicy>,
@@ -592,9 +628,16 @@ impl CacheMeter {
             enabled: std::sync::atomic::AtomicBool::new(true),
             capacity: DEFAULT_CAPACITY,
             miss_diagnostics: true,
+            enforce_min_tokens: false,
             flush_interval_secs: DEFAULT_FLUSH_INTERVAL_SECS,
             policy: parking_lot::RwLock::new(Default::default()),
         }
+    }
+
+    /// 启用或关闭按模型区分的最小可缓存 token 门槛校验（生产默认开启）。
+    pub fn with_min_token_threshold(mut self, enabled: bool) -> Self {
+        self.enforce_min_tokens = enabled;
+        self
     }
 
     /// 计量模拟是否启用。
@@ -632,18 +675,55 @@ impl CacheMeter {
         self
     }
 
-    pub(crate) fn fixed_usage(&self, req: &MessagesRequest) -> Option<CacheUsage> {
-        if !self.is_enabled() { return None; }
+    pub(crate) fn fixed_usage(&self, req: &MessagesRequest, key_id: u64) -> Option<CacheUsage> {
+        if !self.is_enabled() {
+            return None;
+        }
         let policy = self.policy();
-        if !policy.fixed { return None; }
+        if !policy.fixed {
+            return None;
+        }
+        // 未声明任何 cache_control 时绝不伪造缓存命中/写入。
+        if !super::protocol::request_has_any_cache_control(req) {
+            return None;
+        }
+        if self.enforce_min_tokens {
+            let blocks = extract_blocks(req);
+            let prompt_total_est: u32 = blocks.iter().map(|b| b.tokens).sum();
+            let min_tokens = super::protocol::min_cacheable_tokens(&req.model);
+            if prompt_total_est < min_tokens {
+                return None;
+            }
+            // 冷启动保护：首次见到该前缀时回退到真实断点计量（cache_read = 0, cache_creation > 0），
+            // 仅在前缀已在 TTL 内预热过时按固定比例分摊。
+            if let Some(seed) = isolation_seed(req, key_id, self.enforce_min_tokens) {
+                let breakpoints = resolve_breakpoints(&blocks, req.cache_control.as_ref());
+                if breakpoints.is_empty() {
+                    return None;
+                }
+                let (_, cum_hashes) = compute_cumulative_hashes(&seed, req, &blocks);
+                let any_warm = breakpoints.iter().any(|bp| {
+                    let start = lookback_start_index(&blocks, bp.block_idx);
+                    (start..=bp.block_idx)
+                        .rev()
+                        .any(|idx| matches!(self.probe_outcome(cum_hashes[idx]), LookupOutcome::Hit(_)))
+                });
+                if !any_warm {
+                    return None;
+                }
+            }
+        }
         let jitter_seed = fastrand::u64(..);
         let (_, creation, read) = policy.split_with_seed(1_000_000, jitter_seed);
+        let one_hour = super::cache_policy::request_uses_one_hour(req);
         Some(CacheUsage {
             cache_read: read,
             cache_covered_est: read + creation,
             prompt_total_est: 1_000_000,
             policy: Some(policy),
-            one_hour: super::cache_policy::request_uses_one_hour(req),
+            one_hour,
+            creation_1h_est: if one_hour { creation } else { 0 },
+            creation_5m_est: if one_hour { 0 } else { creation },
             jitter_seed,
         })
     }
@@ -1185,7 +1265,6 @@ pub type SharedCacheMeter = Arc<CacheMeter>;
 // 与请求体协议层的接线
 // ============================================================================
 
-use super::stream::estimate_tokens;
 use super::types::{CacheControl, MessagesRequest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1194,9 +1273,17 @@ enum LookbackGroup {
     ToolResult,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptSection {
+    Tool,
+    System,
+    Message,
+}
+
 /// 协议层打平后的一个 Prompt Block
 #[derive(Debug, Clone)]
 struct PromptBlock {
+    section: PromptSection,
     signature: Vec<u8>,
     tokens: u32,
     cache_control: Option<CacheControl>,
@@ -1223,10 +1310,11 @@ fn extract_blocks(req: &MessagesRequest) -> Vec<PromptBlock> {
         for t in tools {
             let value = serde_json::to_value(t).unwrap_or(serde_json::Value::Null);
             let content = without_cache_control(&value);
-            let serialized = serde_json::to_string(&content).unwrap_or_default();
             blocks.push(PromptBlock {
+                section: PromptSection::Tool,
                 signature: prompt_block_signature("tool", None, &content),
-                tokens: estimate_tokens(&serialized).max(0) as u32,
+                tokens: crate::token::count_tool_tokens_for_model(&req.model, t)
+                    .min(u32::MAX as u64) as u32,
                 cache_control: t.cache_control.clone(),
                 invalid_cache_control: false,
                 cacheable: true,
@@ -1242,8 +1330,10 @@ fn extract_blocks(req: &MessagesRequest) -> Vec<PromptBlock> {
             let value = serde_json::to_value(sys).unwrap_or(serde_json::Value::Null);
             let content = without_cache_control(&value);
             blocks.push(PromptBlock {
+                section: PromptSection::System,
                 signature: prompt_block_signature("system", None, &content),
-                tokens: estimate_tokens(&sys.text).max(0) as u32,
+                tokens: crate::token::count_tokens_for_model(&req.model, &sys.text)
+                    .min(u32::MAX as u64) as u32,
                 cache_control: sys.cache_control.clone(),
                 invalid_cache_control: false,
                 cacheable: !sys.text.trim().is_empty(),
@@ -1276,8 +1366,10 @@ fn extract_blocks(req: &MessagesRequest) -> Vec<PromptBlock> {
                 // 签名不一致会让后续每轮的消息断点都算不中。
                 let content = serde_json::json!({"type": "text", "text": s});
                 blocks.push(PromptBlock {
+                    section: PromptSection::Message,
                     signature: prompt_block_signature("message", Some(&msg.role), &content),
-                    tokens: estimate_tokens(s).max(0) as u32,
+                    tokens: crate::token::count_tokens_for_model(&req.model, s)
+                        .min(u32::MAX as u64) as u32,
                     cache_control: None,
                     invalid_cache_control: false,
                     cacheable: !s.trim().is_empty(),
@@ -1302,8 +1394,9 @@ fn extract_blocks(req: &MessagesRequest) -> Vec<PromptBlock> {
                         _ => None,
                     };
                     blocks.push(PromptBlock {
+                        section: PromptSection::Message,
                         signature: prompt_block_signature("message", Some(&msg.role), &content),
-                        tokens: block_tokens(&content),
+                        tokens: block_tokens_for_model(&req.model, &content),
                         cache_control,
                         invalid_cache_control,
                         cacheable: block_is_cacheable(&content),
@@ -1451,59 +1544,30 @@ fn resolve_breakpoints(
     breakpoints
 }
 
-/// 异步调用 CacheMeter 计算本次请求的缓存覆盖情况（优先查询共享 Redis，失败降级本地），并把断点记录回 cache、刷新 TTL。
-/// 返回 [`CacheUsage`]，由调用方在拿到真实 total 后做互斥分摊。
-pub async fn compute_cache_usage(
-    cache: &CacheMeter,
+/// 按官方层级顺序（seed + model -> tools -> system -> messages_context -> messages）
+/// 计算每个 block 的累计 token 与累计前缀哈希。
+fn compute_cumulative_hashes(
+    seed: &str,
     req: &MessagesRequest,
-    key_id: u64,
-) -> CacheUsage {
-    // 总开关关闭：不查不写，全量 prompt 计入 input（缓存两项为 0）。
-    if !cache.is_enabled() {
-        return CacheUsage::default();
-    }
-    if let Some(usage) = cache.fixed_usage(req) {
-        return usage;
-    }
-
-    let blocks = extract_blocks(req);
-    if blocks.is_empty() {
-        return CacheUsage::default();
-    }
-
-    let prompt_total_est: u32 = blocks.iter().map(|b| b.tokens).sum();
-
-    // 解析断点（显式 + 顶层自动）
-    let breakpoints = resolve_breakpoints(&blocks, req.cache_control.as_ref());
-    if breakpoints.is_empty() {
-        // 无断点：官方不会缓存，全部计入 input
-        cache.note_miss_no_breakpoint();
-        return CacheUsage {
-            prompt_total_est: prompt_total_est as i32,
-            ..Default::default()
-        };
-    }
-
-    // 会话隔离种子
-    let Some(seed) = isolation_seed(req, key_id) else {
-        cache.note_miss_no_seed();
-        return CacheUsage {
-            prompt_total_est: prompt_total_est as i32,
-            ..Default::default()
-        };
-    };
-
-    // 计算每个 block 的 cumulative tokens 和 cumulative hashes
+    blocks: &[PromptBlock],
+) -> (Vec<u32>, Vec<u64>) {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hash_frame(&mut hasher, seed.as_bytes());
-    hash_frame(&mut hasher, &request_global_cache_context(req));
+    let canonical_model = super::protocol::canonical_anthropic_model_id(&req.model);
+    hash_frame(&mut hasher, canonical_model.as_bytes());
 
     let mut cum_tokens = Vec::with_capacity(blocks.len());
     let mut cum_hashes = Vec::with_capacity(blocks.len());
     let mut current_cum: u32 = 0;
+    let mut entered_messages = false;
 
-    for b in &blocks {
+    for b in blocks {
+        // tool_choice / thinking / output_config 只使 messages 缓存失效，不影响 tools / system 缓存。
+        if b.section == PromptSection::Message && !entered_messages {
+            entered_messages = true;
+            hash_frame(&mut hasher, &request_messages_cache_context(req));
+        }
         hash_frame(&mut hasher, &b.signature);
         current_cum = current_cum.saturating_add(b.tokens);
         cum_tokens.push(current_cum);
@@ -1512,6 +1576,151 @@ pub async fn compute_cache_usage(
         let mut buf = [0u8; 8];
         buf.copy_from_slice(&digest[..8]);
         cum_hashes.push(u64::from_be_bytes(buf));
+    }
+
+    (cum_tokens, cum_hashes)
+}
+
+/// 根据命中的最长前缀 `max_read_tokens` 和本次生效的断点列表，拆分新写入的 5m 与 1h 估算 token。
+fn compute_creation_ttl_split(
+    breakpoints: &[Breakpoint],
+    cum_tokens: &[u32],
+    max_read_tokens: u32,
+) -> (i32, i32, bool) {
+    let mut creation_5m: u32 = 0;
+    let mut creation_1h: u32 = 0;
+    let mut prev = max_read_tokens;
+    for bp in breakpoints {
+        let bp_cum = cum_tokens[bp.block_idx];
+        if bp_cum > prev {
+            let delta = bp_cum - prev;
+            if bp.ttl_secs > DEFAULT_TTL_SECS {
+                creation_1h = creation_1h.saturating_add(delta);
+            } else {
+                creation_5m = creation_5m.saturating_add(delta);
+            }
+            prev = bp_cum;
+        }
+    }
+    let one_hour = creation_1h > 0 && creation_5m == 0;
+    (creation_5m as i32, creation_1h as i32, one_hour)
+}
+
+/// 异步调用 CacheMeter 计算本次请求的缓存覆盖情况（优先查询共享 Redis，失败降级本地），并把断点记录回 cache、刷新 TTL。
+/// 返回 [`CacheUsage`]，由调用方在拿到真实 total 后做互斥分摊。
+/// 待提交的缓存前缀条目：仅在上游调用真正成功（非 429/5xx）后再写入 `CacheMeter`，
+/// 防止冷启动请求撞 429 后被提前写入缓存，导致客户端重试首轮时误报 `cache_read` 而丢失 `cache_creation`。
+#[derive(Debug, Clone, Default)]
+pub struct PendingCacheWrites {
+    entries: Vec<(u64, u32, i64)>,
+}
+
+impl PendingCacheWrites {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// 将 `compute_cache_usage_deferred` 产出的待写入条目真正落盘到 `CacheMeter`（本地 + 远端）。
+pub async fn commit_pending_cache_writes(cache: &CacheMeter, pending: &PendingCacheWrites) {
+    for &(hash, tokens, ttl_secs) in &pending.entries {
+        cache.record_entry(hash, tokens, ttl_secs);
+        if let Some(remote) = &cache.remote {
+            let _ = remote.try_acquire_lock(hash, 1500).await;
+            remote.record_entry(hash, tokens, ttl_secs).await;
+        }
+    }
+}
+
+pub async fn compute_cache_usage(
+    cache: &CacheMeter,
+    req: &MessagesRequest,
+    key_id: u64,
+) -> CacheUsage {
+    let (usage, pending) = compute_cache_usage_deferred(cache, req, key_id).await;
+    commit_pending_cache_writes(cache, &pending).await;
+    usage
+}
+
+/// 两阶段计算缓存用量：先查询现有缓存命中并返回待写入列表，由调用方在上游建连成功后再调用
+/// [`commit_pending_cache_writes`] 提交。
+pub async fn compute_cache_usage_deferred(
+    cache: &CacheMeter,
+    req: &MessagesRequest,
+    key_id: u64,
+) -> (CacheUsage, PendingCacheWrites) {
+    // 总开关关闭：不查不写，全量 prompt 计入 input（缓存两项为 0）。
+    if !cache.is_enabled() {
+        return (CacheUsage::default(), PendingCacheWrites::default());
+    }
+    if let Some(usage) = cache.fixed_usage(req, key_id) {
+        return (usage, PendingCacheWrites::default());
+    }
+
+    let blocks = extract_blocks(req);
+    if blocks.is_empty() {
+        return (CacheUsage::default(), PendingCacheWrites::default());
+    }
+
+    let prompt_total_est: u32 = blocks.iter().map(|b| b.tokens).sum();
+
+    // 解析断点（显式 + 顶层自动）
+    let mut breakpoints = resolve_breakpoints(&blocks, req.cache_control.as_ref());
+    if breakpoints.is_empty() {
+        // 无断点：官方不会缓存，全部计入 input
+        cache.note_miss_no_breakpoint();
+        return (
+            CacheUsage {
+                prompt_total_est: prompt_total_est as i32,
+                ..Default::default()
+            },
+            PendingCacheWrites::default(),
+        );
+    }
+
+    // 会话隔离种子
+    let Some(seed) = isolation_seed(req, key_id, cache.enforce_min_tokens) else {
+        cache.note_miss_no_seed();
+        return (
+            CacheUsage {
+                prompt_total_est: prompt_total_est as i32,
+                ..Default::default()
+            },
+            PendingCacheWrites::default(),
+        );
+    };
+
+    let (cum_tokens, cum_hashes) = compute_cumulative_hashes(&seed, req, &blocks);
+
+    // 生产模式下按官方模型最小可缓存 token 门槛过滤断点（例如 Sonnet 1024 / Opus 4.5+ 4096）。
+    // 门槛判断计入 tools/system/messages 框架开销，与 /v1/messages/count_tokens 口径完全一致。
+    if cache.enforce_min_tokens {
+        let min_tokens = super::protocol::min_cacheable_tokens(&req.model);
+        let max_bp_tokens = breakpoints
+            .iter()
+            .map(|bp| cum_tokens[bp.block_idx].saturating_add(prefix_framing_tokens(req, &blocks, bp.block_idx)))
+            .max()
+            .unwrap_or(0);
+        breakpoints.retain(|bp| {
+            cum_tokens[bp.block_idx]
+                .saturating_add(prefix_framing_tokens(req, &blocks, bp.block_idx))
+                >= min_tokens
+        });
+        if breakpoints.is_empty() {
+            tracing::info!(
+                model = %req.model,
+                max_bp_tokens,
+                min_tokens,
+                "cache_meter skipped breakpoints below model minimum token threshold"
+            );
+            return (
+                CacheUsage {
+                    prompt_total_est: prompt_total_est as i32,
+                    ..Default::default()
+                },
+                PendingCacheWrites::default(),
+            );
+        }
     }
 
     // Lookup: 从每个断点向后检查最多 20 个 block，寻找此前真正写入过的最长前缀
@@ -1575,31 +1784,58 @@ pub async fn compute_cache_usage(
         }
     }
 
-    // Record: 仅在实际断点处写入 entry，每个 entry 保留自身的 TTL
-    for bp in &breakpoints {
-        let hash = cum_hashes[bp.block_idx];
-        let tokens = cum_tokens[bp.block_idx];
-        // 本地必须记录
-        cache.record_entry(hash, tokens, bp.ttl_secs);
-
-        // 若配置了远端，写入远端（附带轻量去重锁尝试，不阻塞）
-        if let Some(remote) = &cache.remote {
-            let _ = remote.try_acquire_lock(hash, 1500).await;
-            remote.record_entry(hash, tokens, bp.ttl_secs).await;
-        }
-    }
+    // 延迟记录：收集待写入断点条目，由调用方在上游建连成功后提交。
+    let pending = PendingCacheWrites {
+        entries: breakpoints
+            .iter()
+            .map(|bp| (cum_hashes[bp.block_idx], cum_tokens[bp.block_idx], bp.ttl_secs))
+            .collect(),
+    };
 
     let covered_tokens = breakpoints
         .last()
         .map(|bp| cum_tokens[bp.block_idx])
         .unwrap_or(0);
+    let (creation_5m_est, creation_1h_est, one_hour) =
+        compute_creation_ttl_split(&breakpoints, &cum_tokens, max_read_tokens);
 
-    CacheUsage {
-        cache_read: max_read_tokens as i32,
-        cache_covered_est: covered_tokens as i32,
-        prompt_total_est: prompt_total_est as i32,
-        ..Default::default()
+    (
+        CacheUsage {
+            cache_read: max_read_tokens as i32,
+            cache_covered_est: covered_tokens as i32,
+            prompt_total_est: prompt_total_est as i32,
+            creation_5m_est,
+            creation_1h_est,
+            one_hour,
+            ..Default::default()
+        },
+        pending,
+    )
+}
+
+/// 计算截至 `bp_idx` 处的请求级框架开销（与 `token::count_all_tokens_local_ref` 保持一致）。
+fn prefix_framing_tokens(req: &MessagesRequest, blocks: &[PromptBlock], bp_idx: usize) -> u32 {
+    let mut framing = crate::token::CONVERSATION_BASE_FRAMING_TOKENS;
+    let slice = &blocks[..=bp_idx.min(blocks.len().saturating_sub(1))];
+    if req.tools.as_ref().is_some_and(|t| !t.is_empty())
+        && slice.iter().any(|b| b.section == PromptSection::Tool)
+    {
+        framing += crate::token::TOOLS_BASE_FRAMING_TOKENS;
     }
+    if req.system.as_ref().is_some_and(|s| !s.is_empty())
+        && slice.iter().any(|b| b.section == PromptSection::System)
+    {
+        framing += crate::token::SYSTEM_FRAMING_TOKENS;
+    }
+    let msg_blocks = slice
+        .iter()
+        .filter(|b| b.section == PromptSection::Message)
+        .count() as u64;
+    if msg_blocks > 0 {
+        framing += crate::token::MESSAGE_FRAMING_TOKENS
+            .saturating_mul(msg_blocks.min(req.messages.len().max(1) as u64));
+    }
+    framing.min(u32::MAX as u64) as u32
 }
 
 /// 同步计算本地缓存覆盖情况（仅使用进程内内存存储，供无异步上下文或纯同步测试复用）。
@@ -1613,7 +1849,7 @@ pub fn compute_cache_usage_sync(
     if !cache.is_enabled() {
         return CacheUsage::default();
     }
-    if let Some(usage) = cache.fixed_usage(req) {
+    if let Some(usage) = cache.fixed_usage(req, key_id) {
         return usage;
     }
 
@@ -1625,7 +1861,7 @@ pub fn compute_cache_usage_sync(
     let prompt_total_est: u32 = blocks.iter().map(|b| b.tokens).sum();
 
     // 解析断点（显式 + 顶层自动）
-    let breakpoints = resolve_breakpoints(&blocks, req.cache_control.as_ref());
+    let mut breakpoints = resolve_breakpoints(&blocks, req.cache_control.as_ref());
     if breakpoints.is_empty() {
         cache.note_miss_no_breakpoint();
         return CacheUsage {
@@ -1634,7 +1870,7 @@ pub fn compute_cache_usage_sync(
         };
     }
 
-    let Some(seed) = isolation_seed(req, key_id) else {
+    let Some(seed) = isolation_seed(req, key_id, cache.enforce_min_tokens) else {
         cache.note_miss_no_seed();
         return CacheUsage {
             prompt_total_est: prompt_total_est as i32,
@@ -1642,24 +1878,21 @@ pub fn compute_cache_usage_sync(
         };
     };
 
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hash_frame(&mut hasher, seed.as_bytes());
-    hash_frame(&mut hasher, &request_global_cache_context(req));
+    let (cum_tokens, cum_hashes) = compute_cumulative_hashes(&seed, req, &blocks);
 
-    let mut cum_tokens = Vec::with_capacity(blocks.len());
-    let mut cum_hashes = Vec::with_capacity(blocks.len());
-    let mut current_cum: u32 = 0;
-
-    for b in &blocks {
-        hash_frame(&mut hasher, &b.signature);
-        current_cum = current_cum.saturating_add(b.tokens);
-        cum_tokens.push(current_cum);
-
-        let digest = hasher.clone().finalize();
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(&digest[..8]);
-        cum_hashes.push(u64::from_be_bytes(buf));
+    if cache.enforce_min_tokens {
+        let min_tokens = super::protocol::min_cacheable_tokens(&req.model);
+        breakpoints.retain(|bp| {
+            cum_tokens[bp.block_idx]
+                .saturating_add(prefix_framing_tokens(req, &blocks, bp.block_idx))
+                >= min_tokens
+        });
+        if breakpoints.is_empty() {
+            return CacheUsage {
+                prompt_total_est: prompt_total_est as i32,
+                ..Default::default()
+            };
+        }
     }
 
     let mut max_read_tokens: u32 = 0;
@@ -1709,17 +1942,26 @@ pub fn compute_cache_usage_sync(
         .last()
         .map(|bp| cum_tokens[bp.block_idx])
         .unwrap_or(0);
+    let (creation_5m_est, creation_1h_est, one_hour) =
+        compute_creation_ttl_split(&breakpoints, &cum_tokens, max_read_tokens);
 
     CacheUsage {
         cache_read: max_read_tokens as i32,
         cache_covered_est: covered_tokens as i32,
         prompt_total_est: prompt_total_est as i32,
+        creation_5m_est,
+        creation_1h_est,
+        one_hour,
         ..Default::default()
     }
 }
 
 /// 生成会话隔离种子，作为前缀哈希链的最前置输入。
-fn isolation_seed(req: &MessagesRequest, key_id: u64) -> Option<String> {
+///
+/// 严格 Anthropic 模式（`strict_org_scope == true`）下对齐官方按组织/Key 隔离的语义：
+/// 显式携带 session 时按 session 隔离；无 session 时按 `key:{key_id}` 隔离，使同一 API Key 下
+/// 共用相同 `system`/`tools` 前缀的不同对话能够正常命中前缀缓存。
+fn isolation_seed(req: &MessagesRequest, key_id: u64, strict_org_scope: bool) -> Option<String> {
     if let Some(session) = req
         .metadata
         .as_ref()
@@ -1732,11 +1974,7 @@ fn isolation_seed(req: &MessagesRequest, key_id: u64) -> Option<String> {
             Some(format!("key:{key_id}:sess:{session}"))
         };
     }
-    if key_id == 0 {
-        // 主 Key 被多个客户端共用，不能按 key 隔离（会把别人的前缀记成命中）。
-        // pi-ai 系客户端（如 DeepSeek Harness）既不发 metadata.user_id，也发不出会话请求头，
-        // 这里退回到与粘性路由同一个按内容派生的会话 id（系统提示 + 第一条 user 消息）：
-        // 同一会话每轮得到同一个种子，不同会话互不命中。
+    if key_id == 0 && !strict_org_scope {
         let derived = super::converter::derive_conversation_id(req);
         return Some(format!("derived:{derived}"));
     }
@@ -1815,28 +2053,17 @@ fn block_is_cacheable(value: &serde_json::Value) -> bool {
     }
 }
 
+#[allow(dead_code)]
 fn block_tokens(value: &serde_json::Value) -> u32 {
-    let block_type = value.get("type").and_then(|value| value.as_str());
-    if block_type == Some("image") {
-        let (media_type, data) = image_source_parts(value);
-        return crate::image_resize::estimate_image_tokens(media_type, data);
-    }
-    if matches!(block_type, Some("text" | "thinking"))
-        && let Some(text) = value
-            .get(if block_type == Some("text") {
-                "text"
-            } else {
-                "thinking"
-            })
-            .and_then(|value| value.as_str())
-    {
-        return estimate_tokens(text).max(0) as u32;
-    }
-    let serialized = serde_json::to_string(value).unwrap_or_default();
-    estimate_tokens(&serialized).max(0) as u32
+    crate::token::count_content_block_tokens(value).min(u32::MAX as u64) as u32
 }
 
-fn request_global_cache_context(req: &MessagesRequest) -> Vec<u8> {
+fn block_tokens_for_model(model: &str, value: &serde_json::Value) -> u32 {
+    crate::token::count_content_block_tokens_for_model(model, value).min(u32::MAX as u64) as u32
+}
+
+/// 仅影响 messages 段缓存的请求级配置（与 Anthropic tools → system → messages 失效层级对齐）。
+fn request_messages_cache_context(req: &MessagesRequest) -> Vec<u8> {
     let thinking = req.thinking.as_ref().map(|thinking| {
         serde_json::json!({
             "type": thinking.thinking_type,
@@ -1849,7 +2076,6 @@ fn request_global_cache_context(req: &MessagesRequest) -> Vec<u8> {
         })
     });
     serde_json::to_vec(&serde_json::json!({
-        "model": req.model,
         "tool_choice": req.tool_choice,
         "thinking": thinking,
         "output_config": output_config,
@@ -1882,22 +2108,13 @@ fn hash_frame(hasher: &mut sha2::Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-fn image_source_parts(v: &serde_json::Value) -> (&str, &str) {
-    let src = v.get("source");
-    let media_type = src
-        .and_then(|s| s.get("media_type"))
-        .and_then(|x| x.as_str())
-        .unwrap_or("");
-    let data = src
-        .and_then(|s| s.get("data"))
-        .and_then(|x| x.as_str())
-        .unwrap_or("");
-    (media_type, data)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn estimate_tokens(text: &str) -> i32 {
+        crate::token::count_tokens(text) as i32
+    }
 
     #[test]
     fn lookup_miss_then_record_then_hit() {
@@ -1983,6 +2200,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            ..Default::default()
         }
     }
 
@@ -2097,6 +2315,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            ..Default::default()
         };
         let u1 = compute_cache_usage_sync(&cache, &req1, 1);
         assert_eq!(u1.cache_covered_est, 0);
@@ -2357,6 +2576,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: auto_cc.clone(),
+            ..Default::default()
         };
 
         let res1 = compute_cache_usage_sync(&cache, &turn1, 1);
@@ -2390,6 +2610,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: auto_cc.clone(),
+            ..Default::default()
         };
 
         let res2 = compute_cache_usage_sync(&cache, &turn2, 1);
@@ -2447,7 +2668,8 @@ mod tests {
             thinking: None,
             output_config: None,
             metadata: None,
-            cache_control: None, // 无顶层自动缓存
+            cache_control: None, // 无顶层自动缓存,
+            ..Default::default()
         };
 
         let res1 = compute_cache_usage_sync(&cache, &req1, 1);
@@ -2495,6 +2717,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            ..Default::default()
         };
 
         let res2 = compute_cache_usage_sync(&cache, &req2, 1);
@@ -2535,6 +2758,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            ..Default::default()
         };
         let res1 = compute_cache_usage_sync(&cache, &turn1, 1);
         assert_eq!(res1.cache_read, 0);
@@ -2580,6 +2804,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            ..Default::default()
         };
         let res_within = compute_cache_usage_sync(&cache, &req_within_20, 1);
         assert_eq!(
@@ -2630,6 +2855,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            ..Default::default()
         };
         let res_exceeded = compute_cache_usage_sync(&cache_exceeded, &req_exceeded, 1);
         assert_eq!(
@@ -2661,6 +2887,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            ..Default::default()
         };
 
         for block_type in ["tool_use", "tool_result"] {
@@ -2721,6 +2948,7 @@ mod tests {
                 output_config: None,
                 metadata: None,
                 cache_control: None,
+                ..Default::default()
             };
 
             let warm = compute_cache_usage_sync(&cache, &next_request, 1);
@@ -2765,6 +2993,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            ..Default::default()
         };
 
         let u1 = compute_cache_usage_sync(&cache, &req, 1);
@@ -2818,6 +3047,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            ..Default::default()
         };
 
         let usage = compute_cache_usage_sync(&cache, &req, 1);
@@ -2856,6 +3086,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            ..Default::default()
         };
 
         let usage = compute_cache_usage_sync(&cache, &req, 1);
@@ -2907,6 +3138,7 @@ mod tests {
                     cache_type: "ephemeral".to_string(),
                     ttl: None,
                 }),
+                ..Default::default()
             };
 
         let identical_cache = CacheMeter::new(None);
@@ -3021,16 +3253,20 @@ mod tests {
             thinking: budget_tokens.map(|budget_tokens| Thinking {
                 thinking_type: "enabled".to_string(),
                 budget_tokens,
+                raw_budget_tokens: None,
+                display: None,
             }),
             output_config: effort.map(|effort| OutputConfig {
                 effort: effort.to_string(),
                 format: None,
+                effort_explicit: true,
             }),
             metadata: None,
             cache_control: Some(CacheControl {
                 cache_type: "ephemeral".to_string(),
                 ttl: None,
             }),
+            ..Default::default()
         };
 
         let model_cache = CacheMeter::new(None);
@@ -3120,6 +3356,7 @@ mod tests {
                 cache_type: "ephemeral".to_string(),
                 ttl: None,
             }),
+            ..Default::default()
         };
 
         let cache = CacheMeter::new(None);
@@ -3162,6 +3399,7 @@ mod tests {
                 cache_type: "ephemeral".to_string(),
                 ttl: None,
             }),
+            ..Default::default()
         };
 
         let empty_cache = CacheMeter::new(None);
@@ -3192,6 +3430,7 @@ mod tests {
                 output_config: None,
                 metadata: None,
                 cache_control: top_cache_control,
+                ..Default::default()
             };
 
         // 1. 非 ephemeral 类型
@@ -3339,6 +3578,8 @@ mod tests {
                 input_schema: schema,
                 tool_type: None,
                 max_uses: None,
+                allowed_domains: None,
+                blocked_domains: None,
                 cache_control: None,
             });
         }
@@ -3376,6 +3617,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: top_cc.clone(),
+            ..Default::default()
         };
 
         let u1 = compute_cache_usage_sync(&cache, &turn1, 100);
@@ -3411,6 +3653,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: top_cc.clone(),
+            ..Default::default()
         };
 
         compute_cache_usage_sync(&cache, &turn2, 100);
@@ -3452,6 +3695,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: top_cc.clone(),
+            ..Default::default()
         };
 
         let u3 = compute_cache_usage_sync(&cache, &turn3, 100);
@@ -3517,6 +3761,7 @@ mod tests {
                 cache_type: "ephemeral".to_string(),
                 ttl: None,
             }),
+            ..Default::default()
         };
 
         // Key=1 建立缓存
@@ -3575,6 +3820,7 @@ mod tests {
                 cache_type: "ephemeral".to_string(),
                 ttl: None,
             }),
+            ..Default::default()
         }
         };
 
@@ -3626,6 +3872,7 @@ mod tests {
                 cache_type: "ephemeral".to_string(),
                 ttl: None,
             }),
+            ..Default::default()
         };
 
         let cache = CacheMeter::new(None);
@@ -3672,6 +3919,7 @@ mod tests {
                 cache_type: "ephemeral".to_string(),
                 ttl: None,
             }),
+            ..Default::default()
         };
 
         // 同一会话：首轮写入，次轮命中
@@ -3707,6 +3955,8 @@ mod tests {
                 description: "desc".to_string(),
                 input_schema: schema,
                 max_uses: None,
+                allowed_domains: None,
+                blocked_domains: None,
                 cache_control: None,
             }
         };
@@ -3747,6 +3997,7 @@ mod tests {
                 cache_type: "ephemeral".to_string(),
                 ttl: None,
             }),
+            ..Default::default()
         };
 
         let cache = CacheMeter::new(None);
@@ -3853,6 +4104,7 @@ mod tests {
                 cache_type: "ephemeral".to_string(),
                 ttl: None,
             }),
+            ..Default::default()
         };
 
         let cache = CacheMeter::new(None);
@@ -3942,6 +4194,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             stream: false,
+            ..Default::default()
         };
 
         // 实例 1：挂载 fake_redis，首次请求（冷启动 miss）
@@ -4601,6 +4854,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            ..Default::default()
         }
     }
 
@@ -4634,6 +4888,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            ..Default::default()
         };
         // 第一轮：首条消息是带断点的块数组
         let round1 = make(vec![Message {
@@ -4730,6 +4985,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            ..Default::default()
         }
     }
 

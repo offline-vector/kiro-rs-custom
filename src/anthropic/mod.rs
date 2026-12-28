@@ -28,6 +28,7 @@ pub(crate) mod converter;
 mod handlers;
 pub(crate) mod middleware;
 mod openai;
+pub mod protocol;
 mod responses;
 pub(crate) mod router;
 mod structured_output;
@@ -36,6 +37,9 @@ pub mod stream;
 pub mod types;
 mod websearch;
 mod websearch_loop;
+
+#[cfg(test)]
+mod anti_detect_tests;
 
 #[cfg(test)]
 mod gateway_tests;

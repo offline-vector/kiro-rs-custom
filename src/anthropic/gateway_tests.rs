@@ -303,17 +303,11 @@ async fn assert_ungrouped_key_usage(is_system: bool) {
     assert_eq!(key_id == 0, is_system);
     assert_eq!(manager.group_of(key_id), None);
 
-    let app = super::router::create_router_with_shared_provider(
-        fixture.state.kiro_provider.clone(),
-        false,
-        ToolCompatibilityMode::Raw,
-        Some(manager.clone()),
-        None,
-        None,
-        None,
-        None,
-        None,
-    );
+    let state = AppState::new(false, ToolCompatibilityMode::Raw)
+        .with_shared_kiro_provider(fixture.state.kiro_provider.clone().unwrap())
+        .with_usage(Some(manager.clone()), None, None)
+        .with_anthropic_strict_compat(false);
+    let app = super::router::create_router_with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -798,7 +792,8 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
     )]);
     let provider = KiroProvider::new(manager, endpoints, "fixture".to_owned());
     let state = AppState::new(false, ToolCompatibilityMode::Raw)
-        .with_shared_kiro_provider(Arc::new(provider));
+        .with_shared_kiro_provider(Arc::new(provider))
+        .with_anthropic_strict_compat(false);
     Fixture {
         state,
         calls,
@@ -980,7 +975,7 @@ async fn effective_call_billing_http_quota_and_non_generation_routes() {
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     let error: serde_json::Value = response.json().await.unwrap();
     assert_eq!(error["error"]["type"], "rate_limit_error");
-    assert!(error["error"]["message"].as_str().unwrap().contains("有效调用次数"));
+    assert!(error["error"]["message"].as_str().unwrap().contains("rate limit"));
     assert_eq!(fixture.calls.load(Ordering::Relaxed), 1);
     assert_eq!(manager.list()[0].total_successful_calls, 1);
     task.abort();

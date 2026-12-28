@@ -13,10 +13,13 @@ RUN apk add --no-cache musl-dev perl make
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock* ./
+RUN mkdir -p src && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release --no-default-features -j $(nproc) \
+    && rm -rf src target/release/kiro-rs target/release/deps/kiro_rs* target/release/.fingerprint/kiro-rs-*
 COPY src ./src
 COPY --from=frontend-builder /app/admin-ui/dist /app/admin-ui/dist
 
-RUN cargo build --release --no-default-features
+RUN touch src/main.rs && cargo build --release --no-default-features -j $(nproc)
 
 FROM alpine:3.21
 

@@ -178,6 +178,7 @@ pub fn request_uses_one_hour(req: &MessagesRequest) -> bool {
         })
 }
 
+#[allow(dead_code)]
 pub fn creation_details(creation: i32, one_hour: bool) -> Value {
     let creation = creation.max(0);
     json!({

@@ -6096,11 +6096,9 @@ mod cache_metering_config_tests {
         let service =
             service_with(Config::default()).with_custom_headers(Some(custom_headers.clone()));
 
-        // 默认配置
+        // 默认配置（不主动注入任何中转特征头）
         let res = service.get_custom_headers();
-        assert_eq!(res.headers.len(), 2);
-        assert_eq!(res.headers[0].key, "X-Oneapi-Request-Id");
-        assert_eq!(res.headers[0].value, "{trace_id}");
+        assert!(res.headers.is_empty());
 
         // 校验非法 key
         let invalid_key_req = SetCustomHeadersRequest {

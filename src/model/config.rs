@@ -166,6 +166,14 @@ pub struct Config {
     #[serde(default = "default_count_tokens_auth_type")]
     pub count_tokens_auth_type: String,
 
+    /// 外部 Anthropic 服务端工具透传基址（可选，仅在请求声明 `web_fetch*` 服务端工具时触发混合分流）
+    #[serde(default)]
+    pub web_fetch_upstream_url: Option<String>,
+
+    /// 外部 Anthropic 服务端工具透传 API Key（可选）
+    #[serde(default)]
+    pub web_fetch_upstream_api_key: Option<String>,
+
     /// HTTP 代理地址（可选）
     /// 支持格式: http://host:port, https://host:port, socks5://host:port
     #[serde(default)]
@@ -471,9 +479,35 @@ pub struct Config {
     #[serde(default)]
     pub refusal_fallback: crate::model::refusal_fallback::RefusalFallbackConfig,
 
+    /// 是否开启严格 Anthropic 协议兼容模式（默认 true）。
+    /// 开启后强制执行官方请求校验、官方响应头、密码学 thinking 签名校验与防代理指纹剥离。
+    #[serde(default = "default_anthropic_strict_compat")]
+    pub anthropic_strict_compat: bool,
+
+    /// 是否在 `/v1/...` 主路由上全局开启下游 NewAPI 中转与旧版客户端入参无损兼容改写（默认 false）：
+    /// - 默认 `false` 时：`/v1/...` 保持 100% 纯官方 Anthropic 1P 严格校验（对篡改签名、Claude 5.x 旧版
+    ///   `thinking.type="enabled"/"disabled"`、废弃 `temperature/top_p/top_k`、强制 `tool_choice`、
+    ///   assistant prefill 等精确返回官方 HTTP 400，供官方 1P 直出验真渠道使用）；
+    ///   同时 `/cc/v1/...` 路由始终自动开启本兼容模式（供多级中转或旧客户端渠道挂载 `/cc` 使用）。
+    /// - 若显式设为 `true`，则 `/v1/...` 与 `/cc/v1/...` 均开启旧版入参归一化与跨渠道签名兼容。
+    #[serde(default = "default_anthropic_relay_compat")]
+    pub anthropic_relay_compat: bool,
+
+    /// Anthropic 响应限流头风格：`auto`（默认，按 OAuth/API key 自动切换）、`standard` 或 `oauth`。
+    #[serde(default)]
+    pub rate_limit_header_profile: crate::anthropic::protocol::RateLimitHeaderProfile,
+
     /// 配置文件路径（运行时元数据，不写入 JSON）
     #[serde(skip)]
     config_path: Option<PathBuf>,
+}
+
+fn default_anthropic_strict_compat() -> bool {
+    true
+}
+
+fn default_anthropic_relay_compat() -> bool {
+    false
 }
 
 fn default_host() -> String {
@@ -639,6 +673,8 @@ impl Default for Config {
             count_tokens_api_url: None,
             count_tokens_api_key: None,
             count_tokens_auth_type: default_count_tokens_auth_type(),
+            web_fetch_upstream_url: None,
+            web_fetch_upstream_api_key: None,
             proxy_url: None,
             proxy_username: None,
             proxy_password: None,
@@ -689,6 +725,9 @@ impl Default for Config {
             credential_metadata_schema: None,
             custom_headers: crate::model::custom_headers::default_custom_headers(),
             refusal_fallback: crate::model::refusal_fallback::RefusalFallbackConfig::default(),
+            anthropic_strict_compat: default_anthropic_strict_compat(),
+            anthropic_relay_compat: default_anthropic_relay_compat(),
+            rate_limit_header_profile: Default::default(),
             config_path: None,
         }
     }

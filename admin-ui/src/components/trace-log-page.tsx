@@ -521,7 +521,10 @@ function compactThinkingSpec(spec?: string | null): string {
   return spec
 }
 
-function returnedThinkingModeLabel(mode?: ReturnedThinkingMode | null): string {
+function returnedThinkingModeLabel(
+  mode?: ReturnedThinkingMode | null,
+  isMismatch = false,
+): string {
   switch (mode) {
     case 'native':
       return '原生'
@@ -530,7 +533,7 @@ function returnedThinkingModeLabel(mode?: ReturnedThinkingMode | null): string {
     case 'tag':
       return '标签'
     case 'suppressed':
-      return '被吞'
+      return isMismatch ? '被吞' : '已过滤'
     case 'none':
       return '无思考'
     default:
@@ -625,10 +628,11 @@ function ThinkingCell({ rec }: { rec: TraceRecord }) {
     chars === 0 &&
     rec.thinkingMatch !== 'mismatch'
 
+  const isMismatch = rec.thinkingMatch === 'mismatch'
   const titleLines = [
     `客户端请求: ${clientRaw}`,
     `实际下发上游: ${upstreamRaw}`,
-    `上游实际返回: ${returnedThinkingModeLabel(rec.returnedThinkingMode)} (${formatTokenFull(chars)} 字符)`,
+    `上游实际返回: ${returnedThinkingModeLabel(rec.returnedThinkingMode, isMismatch)} (${formatTokenFull(chars)} 字符)`,
     matchInfo ? `一致性判定: ${matchInfo.label} — ${matchInfo.desc}` : '一致性判定: 无（非成功请求或老记录）',
     rec.stopReason ? `终止原因: ${rec.stopReason}` : null,
   ].filter(Boolean)
@@ -647,17 +651,21 @@ function ThinkingCell({ rec }: { rec: TraceRecord }) {
 
   const returnedCls =
     mode === 'suppressed'
-      ? 'text-destructive font-medium'
-      : mode === 'none' && rec.thinkingMatch === 'mismatch'
+      ? isMismatch
+        ? 'text-destructive font-medium'
+        : 'text-muted-foreground/70'
+      : mode === 'none' && isMismatch
         ? 'text-destructive'
-        : chars > 0
+        : chars > 0 || mode === 'native'
           ? 'text-violet-600 dark:text-violet-400'
           : 'text-muted-foreground/70'
 
   const returnedText =
     mode === 'none'
       ? '无思考'
-      : `${returnedThinkingModeLabel(rec.returnedThinkingMode)} ${formatThinkingChars(chars)}`
+      : mode === 'native' && chars === 0
+        ? '原生 (仅签名)'
+        : `${returnedThinkingModeLabel(rec.returnedThinkingMode, isMismatch)} ${formatThinkingChars(chars)}`
 
   return (
     <span
@@ -690,6 +698,7 @@ function ThinkingDetailPanel({ rec }: { rec: TraceRecord }) {
     return null
   }
   const matchInfo = thinkingMatchStyle(rec.thinkingMatch)
+  const isMismatch = rec.thinkingMatch === 'mismatch'
   const chars = rec.returnedThinkingChars ?? 0
   const mode = rec.returnedThinkingMode
 
@@ -726,25 +735,29 @@ function ThinkingDetailPanel({ rec }: { rec: TraceRecord }) {
 
         <div
           className={`rounded-md p-2 ${
-            mode === 'suppressed'
+            mode === 'suppressed' && isMismatch
               ? 'bg-destructive/10 border border-destructive/25'
-              : chars > 0
+              : chars > 0 || mode === 'native'
                 ? 'bg-violet-500/10 border border-violet-500/20'
                 : 'bg-secondary/40'
           }`}
         >
           <div className="text-[11px] text-muted-foreground">③ 上游实际返回</div>
           <div className="font-mono text-[13px] font-semibold text-foreground">
-            {returnedThinkingModeLabel(mode)}{' '}
+            {returnedThinkingModeLabel(mode, isMismatch)}{' '}
             <span className="tabular-nums text-[12px] text-muted-foreground">
-              ({formatTokenFull(chars)} 字)
+              ({mode === 'native' && chars === 0 ? '仅签名' : `${formatTokenFull(chars)} 字`})
             </span>
           </div>
           <div className="text-[10px] text-muted-foreground/80">
             {mode === 'suppressed'
-              ? '上游有思考但因协议约束被网关吞掉'
+              ? isMismatch
+                ? '请求了思考但被网关抑制未透传'
+                : '上游模型自发思考，按协议未向客户端透传'
               : mode === 'native'
-                ? '上游原生 reasoningContentEvent'
+                ? chars === 0
+                  ? '上游原生思考签名（省略可见文本）'
+                  : '上游原生 reasoningContentEvent'
                 : mode === 'redacted'
                   ? '上游加密 redacted_thinking'
                   : mode === 'tag'

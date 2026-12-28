@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 
 use serde_json::json;
-use uuid::Uuid;
 
 use crate::kiro::model::events::{Event, MeteringEvent, TokenUsage};
 
@@ -1013,7 +1012,7 @@ pub(crate) fn extract_invoke_content_blocks(
                 if !pending_text.is_empty() {
                     blocks.push(json!({"type": "text", "text": std::mem::take(&mut pending_text)}));
                 }
-                let tool_use_id = format!("toolu_{}", Uuid::new_v4().to_string().replace('-', ""));
+                let tool_use_id = super::protocol::generate_tool_use_id();
                 let completed = CompletedToolUse::from_kiro(tool_use_id, &name, input, tool_name_map);
                 blocks.push(completed.to_anthropic_block());
             }
@@ -1299,14 +1298,16 @@ pub struct SseStateManager {
     message_started: bool,
     /// message_delta 是否已发送
     message_delta_sent: bool,
-    /// 活跃的内容块状态
-    active_blocks: HashMap<i32, BlockState>,
+    /// 活跃的内容块状态（BTreeMap 保证块关闭顺序严格按 index 升序）
+    active_blocks: std::collections::BTreeMap<i32, BlockState>,
     /// 消息是否已结束
     message_ended: bool,
     /// 下一个块索引
     next_block_index: i32,
     /// 当前 stop_reason
     stop_reason: Option<String>,
+    /// 触发终止的 stop_sequence（若 stop_reason == "stop_sequence"）
+    stop_sequence: Option<String>,
     /// 上游拒答结构化详情（符合 Anthropic `stop_details` 规范，仅拒答时随 message_delta 下发）
     refusal_stop_details: Option<serde_json::Value>,
     /// 是否有工具调用
@@ -1324,10 +1325,11 @@ impl SseStateManager {
         Self {
             message_started: false,
             message_delta_sent: false,
-            active_blocks: HashMap::new(),
+            active_blocks: std::collections::BTreeMap::new(),
             message_ended: false,
             next_block_index: 0,
             stop_reason: None,
+            stop_sequence: None,
             refusal_stop_details: None,
             has_tool_use: false,
         }
@@ -1361,6 +1363,11 @@ impl SseStateManager {
         self.stop_reason = Some(reason.into());
     }
 
+    /// 设置命中的 stop_sequence。
+    pub fn set_stop_sequence(&mut self, seq: impl Into<String>) {
+        self.stop_sequence = Some(seq.into());
+    }
+
     /// 记录上游拒答的标准化 `stop_details`（仅 `stop_reason == "refusal"` 时随 `message_delta` 发送）。
     pub fn set_refusal_stop_details(&mut self, details: Option<serde_json::Value>) {
         self.refusal_stop_details = details;
@@ -1369,6 +1376,7 @@ impl SseStateManager {
     /// 拒答自动回退到目标模型前清除上一轮尝试的终止状态，同时保留 `message_started` 与块索引单调性。
     pub fn clear_stop_reason_for_fallback(&mut self) {
         self.stop_reason = None;
+        self.stop_sequence = None;
         self.refusal_stop_details = None;
         self.has_tool_use = false;
     }
@@ -1494,7 +1502,7 @@ impl SseStateManager {
     ) -> Vec<SseEvent> {
         let mut events = Vec::new();
 
-        // 关闭所有未关闭的块
+        // 按 index 升序关闭所有未关闭的块
         for (index, block) in self.active_blocks.iter_mut() {
             if block.started && !block.stopped {
                 events.push(SseEvent::new(
@@ -1517,8 +1525,6 @@ impl SseStateManager {
                 "cache_creation_input_tokens": cache_creation_input_tokens,
                 "cache_read_input_tokens": cache_read_input_tokens
             });
-            // 透传上游 meteringEvent 的 credit_* 字段，让客户端拿到与 Kiro
-            // 后端口径一致的计费元数据；只在收到过 meteringEvent 时才追加。
             if let Some(m) = metering {
                 usage_json["credit_usage"] = json!(m.usage);
                 usage_json["credit_unit"] = json!(m.unit);
@@ -1527,7 +1533,7 @@ impl SseStateManager {
             let stop_reason = self.get_stop_reason();
             let mut delta_json = json!({
                 "stop_reason": stop_reason,
-                "stop_sequence": null
+                "stop_sequence": self.stop_sequence
             });
             if stop_reason == REFUSAL_STOP_REASON {
                 if let Some(ref details) = self.refusal_stop_details {
@@ -1598,29 +1604,28 @@ use super::converter::get_context_window_size;
 pub struct StreamContext {
     /// SSE 状态管理器
     pub state_manager: SseStateManager,
-    /// 请求的模型名称
+    /// 请求的模型名称（上游上下文计算用；回退时可能变化）
     pub model: String,
-    /// 消息 ID
+    /// 返回给客户端的规范化 Anthropic 模型名（即使发生 refusal_fallback 也不泄露回退模型名）
+    pub response_model: String,
+    /// 消息 ID（官方 Base58 `msg_01<22>` 格式）
     pub message_id: String,
-    /// 输入 tokens（估算值）
+    /// 输入 tokens（基于客户端实际请求的准确统计）
     pub input_tokens: i32,
-    /// 从 contextUsageEvent 计算的实际输入 tokens
+    /// 从 contextUsageEvent 计算的上游上下文总量（含上游隐藏系统提示）
     pub context_input_tokens: Option<i32>,
     /// 上游 metadataEvent.tokenUsage 的精确最终快照。
     pub provider_token_usage: Option<TokenUsage>,
     /// 输出 tokens 累计
     pub output_tokens: i32,
-    /// 工具块索引映射 (tool_id -> block_index)
+    /// 工具块索引映射 (kiro_tool_id -> block_index)
     pub tool_block_indices: HashMap<String, i32>,
     tool_input_character_counts: HashMap<i32, (i32, i32)>,
     /// 工具名称反向映射（短名称 → 原始名称），用于响应时还原
     pub tool_name_map: HashMap<String, String>,
-    /// 本次请求声明的所有工具名（原始 client 名）。`<invoke>` 文本容错的灾难兜底：
-    /// 只有合成名在此集合里才允许捞回成结构化 tool_use，否则当文本吐出。
-    /// 为空（请求未带 tools）时不捞回任何 invoke——宁可漏捞，不可误执行。
+    /// 本次请求声明的所有工具名（原始 client 名）
     pub known_tool_names: std::collections::HashSet<String>,
-    /// H2：允许从 `<invoke>` 文本合成工具调用的工具及其 input_schema（Kiro 侧名）。
-    /// 为空时不合成。由 handler 按发给上游的工具定义填充。
+    /// H2：允许从 `<invoke>` 文本合成工具调用的工具及其 input_schema（Kiro 侧名）
     pub invoke_tool_schemas: InvokeToolSchemas,
     /// thinking 是否启用
     pub thinking_enabled: bool,
@@ -1628,6 +1633,8 @@ pub struct StreamContext {
     pub stream_native_reasoning: bool,
     /// thinking 内容缓冲区
     pub thinking_buffer: String,
+    /// 当前活跃 thinking 块已吐出的完整文本（用于结束时密码学签名或原生签名登记）
+    accumulated_thinking_text: String,
     /// 明文里 `<invoke>` 工具调用的识别器（H2）。
     invoke_sniffer: InvokeSniffer,
     /// 是否在 thinking 块内
@@ -1638,57 +1645,243 @@ pub struct StreamContext {
     pub thinking_block_index: Option<i32>,
     /// 上游原生 reasoningContentEvent 下发的 thinking 签名
     pending_thinking_signature: Option<String>,
-    /// 文本块索引（thinking 启用时动态分配）
+    /// 文本块索引（按需惰性分配）
     pub text_block_index: Option<i32>,
     /// 是否需要剥离 thinking 内容开头的换行符
-    /// 模型输出 `<thinking>\n` 时，`\n` 可能与标签在同一 chunk 或下一 chunk
     strip_thinking_leading_newline: bool,
-    /// 中转层 CacheMeter 的缓存覆盖情况（estimate 口径）。最终上报时按真实 total
-    /// 做互斥分摊：`input + cache_creation + cache_read == total`，避免把被缓存
-    /// 覆盖的前缀重复计进 input_tokens。
+    /// 中转层 CacheMeter 的缓存覆盖情况
     pub cache_usage: super::cache_metering::CacheUsage,
-    /// meteringEvent 上报的 credit 计费量（上游真实下发，多次事件累加得到本次总量）
+    /// meteringEvent 上报的 credit 计费量
     pub credits: f64,
-    /// 最近一次 meteringEvent 完整 payload（含 unit / unit_plural / usage）。
-    /// 透传到 message_delta.usage 的 `credit_usage` / `credit_unit` / `credit_unit_plural`
-    /// 字段，与 kiro-rs /v1/messages 行为对齐；上游只下发一次则取该次。
+    /// 最近一次 meteringEvent 完整 payload
     pub metering: Option<MeteringEvent>,
-    /// 复读熔断：最近一次作为文本吐出的「尾行」内容（去空白）。
-    /// Opus 长上下文退化时会把同一个 stray token（call/count/card）一行一行无限复读，
-    /// 我们在文本出口处统计「同一短行连续重复了多少次」。
+    /// 复读熔断状态
     repeat_guard_last_line: String,
-    /// 复读熔断：当前尾行已连续重复的次数。
     repeat_guard_run: u32,
-    /// 复读熔断：是否已经触发过熔断（触发后本轮后续文本一律丢弃，不再吐、不写历史）。
     repeat_guard_tripped: bool,
-    /// 工具调用 JSON 校验器：按 tool_use_id 累积，`stop` 时整体解析。
+    /// 工具调用 JSON 校验器
     tool_json_accumulator: ToolJsonAccumulator,
-    /// 工具调用 JSON 错误（非法 / 半截）。一旦置位，收尾时补发 `error` 事件，
-    /// 上层据此把本次请求记为 error 而非 success。
     tool_json_error: Option<ToolJsonAccumulatorError>,
     tool_stream_refused: bool,
-    /// 跨 chunk 过滤混入 assistant 文本的字面 `<tool_use>` XML 泄漏。
+    /// 跨 chunk 过滤混入 assistant 文本的字面 `<tool_use>` XML 泄漏
     tool_use_xml_filter: ToolUseXmlLeakFilter,
-    /// metadataEvent.stopReason 的原始值（上游原生终止原因，M2 / M5）。
+    /// metadataEvent.stopReason 的原始值
     native_stop_reason: Option<String>,
-    /// contextUsageEvent 报告上下文用量达到 100%。
+    /// contextUsageEvent 报告上下文用量达到 100%
     context_window_full: bool,
-    /// 上游实际返回的思考形式（native / redacted / tag / suppressed）
+    /// 上游实际返回的思考形式与字符数
     returned_thinking_mode: Option<&'static str>,
-    /// 上游实际返回的思考字符数（按 Unicode 字符数计）
     returned_thinking_chars: u64,
-    /// 上游内容过滤拒答的结构化详情（若发生 CONTENT_FILTERED）
+    /// 上游内容过滤拒答的结构化详情
     refusal_info: Option<crate::kiro::model::events::Refusal>,
-    /// 是否已向客户端吐出任何可见正文或 tool_use（仅思考或 0 输出时为 false，允许无缝拒答回退）
+    /// 是否已向客户端吐出任何可见正文或 tool_use
     emitted_visible_output: bool,
+    /// 是否启用严格 Anthropic 协议兼容模式（公网 Anthropic 接口开启；内部兼容/单测保持向后兼容）
+    pub anthropic_strict: bool,
+    /// `service_tier` 上报值（默认 "standard"）
+    pub service_tier: &'static str,
+    /// 双向 Kiro <-> Anthropic `toolu_01...` ID 映射器
+    tool_id_mapper: Option<super::protocol::SharedToolIdMapper>,
+    /// thinking 块密码学签名与原生签名登记权威
+    sig_authority: Option<super::protocol::SharedThinkingSignatureAuthority>,
+    /// 流式 `stop_sequences` 匹配器
+    stop_matcher: super::protocol::StopSequenceMatcher,
+    /// 客户端指定的 `max_tokens` 输出预算（严格模式下强制执行截断与 `stop_reason: "max_tokens"`）
+    max_tokens_budget: Option<i32>,
+    /// 已向客户端输出的可见文本累积（用于单调精确计算 `max_tokens` 预算）
+    emitted_text_cumulative: String,
+    /// `emitted_text_cumulative` 的缓存 token 计数，流式增量更新、流结束时做单次精确 BPE 对齐
+    emitted_text_tokens_cached: i32,
+    /// 已向客户端输出的思考文本累积（流结束时单次精确 BPE 校准 `thinking_tokens`）
+    emitted_thinking_cumulative: String,
+    /// `emitted_thinking_cumulative` 的缓存 token 计数
+    emitted_thinking_tokens_cached: i32,
+    /// 从上游原生 Bedrock 签名体积校准出的真实内部思考 token 下界
+    native_sig_thinking_tokens_floor: i32,
+    /// 已吐出的 `redacted_thinking` 块估算 token 数
+    emitted_redacted_thinking_tokens: i32,
+    /// `tool_choice.disable_parallel_tool_use == true` 时最多只允许吐出 1 个 `tool_use`
+    disable_parallel_tool_use: bool,
+    /// 本轮已启动的不同 `tool_use` 块数量
+    emitted_tool_count: usize,
+    /// 是否因命中 `stop_sequences` 或 `max_tokens` 提前终止（调用方可提前断开上游流）
+    aborted_early: bool,
+    /// `thinking.display == "omitted"`（或 4.7/5.x 默认省略思考正文）：保留 `thinking` 块、签名与
+    /// `thinking_tokens` 统计，但不向客户端发送任何 `thinking_delta` 正文事件。
+    omit_thinking_display: bool,
+    /// 在非 Anthropic 入口（如 `/v1/chat/completions`、`/v1/responses`）启用全局严格兼容时，
+    /// 同样隐藏 Kiro 私有 `credit_*` 计费字段并使用客户端口径 `input_tokens`。
+    hide_kiro_internals: bool,
+    /// 实时流式散文 prefill 首部去重器（仅在 `live_streaming_prefill` 路径启用）。
+    streaming_prefill: Option<StreamingPrefillStripper>,
+}
+
+struct StreamingPrefillStripper {
+    prefill: String,
+    buf: String,
+    done: bool,
+}
+
+impl StreamingPrefillStripper {
+    fn new(prefill: String) -> Self {
+        Self {
+            prefill,
+            buf: String::new(),
+            done: false,
+        }
+    }
+
+    fn strip_optional_json_fence<'a>(s: &'a str, is_json: bool) -> &'a str {
+        if !is_json {
+            return s;
+        }
+        let trimmed = s.trim_start();
+        if let Some(after_ticks) = trimmed.strip_prefix("```") {
+            if let Some((_, rest)) = after_ticks.split_once('\n') {
+                return rest.trim_start();
+            }
+        }
+        trimmed
+    }
+
+    fn strip_dup_json_delimiter<'a>(&self, s: &'a str, is_json: bool) -> &'a str {
+        if !is_json {
+            return s;
+        }
+        let pf_end = self.prefill.trim_end().as_bytes().last().copied();
+        if matches!(pf_end, Some(b':' | b',')) {
+            let trimmed = s.trim_start();
+            if trimmed.as_bytes().first().copied() == pf_end {
+                return &trimmed[1..];
+            }
+        }
+        s
+    }
+
+    fn push(&mut self, chunk: &str) -> String {
+        if self.done || self.prefill.is_empty() {
+            return chunk.to_string();
+        }
+        self.buf.push_str(chunk);
+        if let Some(rest) = self.buf.strip_prefix(&self.prefill) {
+            let out = rest.to_string();
+            self.buf.clear();
+            self.done = true;
+            return out;
+        }
+        let is_json = self.prefill.trim_start().starts_with('{')
+            || self.prefill.trim_start().starts_with('[');
+        let trimmed = self.buf.trim_start();
+        if is_json && trimmed.starts_with('`') && !trimmed.contains('\n') && trimmed.len() <= 12 {
+            return String::new();
+        }
+        let candidate = Self::strip_optional_json_fence(&self.buf, is_json);
+        if !candidate.is_empty() {
+            if let Some(rest) = candidate.strip_prefix(&self.prefill) {
+                let out = rest.to_string();
+                self.buf.clear();
+                self.done = true;
+                return out;
+            }
+            if self.prefill.starts_with(candidate) {
+                return String::new();
+            }
+            if is_json && trimmed.starts_with("```") {
+                let out = self.strip_dup_json_delimiter(candidate, true).to_string();
+                self.buf.clear();
+                self.done = true;
+                return out;
+            }
+        } else if self.buf.len() <= 12 {
+            return String::new();
+        }
+        self.done = true;
+        let raw = std::mem::take(&mut self.buf);
+        self.strip_dup_json_delimiter(&raw, is_json).to_string()
+    }
+
+    fn finish(&mut self) -> String {
+        if self.done || self.buf.is_empty() {
+            return String::new();
+        }
+        self.done = true;
+        let raw = std::mem::take(&mut self.buf);
+        let is_json = self.prefill.trim_start().starts_with('{')
+            || self.prefill.trim_start().starts_with('[');
+        if let Some(rest) = raw.strip_prefix(&self.prefill) {
+            return rest.to_string();
+        }
+        let candidate = Self::strip_optional_json_fence(&raw, is_json);
+        if let Some(rest) = candidate.strip_prefix(&self.prefill) {
+            return rest.to_string();
+        }
+        if is_json && raw.trim_start().starts_with("```") {
+            return self.strip_dup_json_delimiter(candidate, true).to_string();
+        }
+        self.strip_dup_json_delimiter(&raw, is_json).to_string()
+    }
 }
 
 impl StreamContext {
+    /// 配置严格 Anthropic 协议兼容上下文（公网 `/v1/messages`、`/cc/v1/messages` 调用）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure_anthropic(
+        &mut self,
+        canonical_model: String,
+        tool_id_mapper: super::protocol::SharedToolIdMapper,
+        sig_authority: super::protocol::SharedThinkingSignatureAuthority,
+        stop_sequences: Vec<String>,
+        max_tokens: Option<i32>,
+        disable_parallel_tool_use: bool,
+        service_tier: &'static str,
+    ) {
+        self.anthropic_strict = true;
+        self.response_model = canonical_model;
+        self.tool_id_mapper = Some(tool_id_mapper);
+        self.sig_authority = Some(sig_authority);
+        self.stop_matcher = super::protocol::StopSequenceMatcher::new(stop_sequences);
+        self.max_tokens_budget = max_tokens;
+        self.disable_parallel_tool_use = disable_parallel_tool_use;
+        self.service_tier = service_tier;
+    }
+
+    /// 设置严格模式下是否按 `thinking.display = "omitted"` 隐藏思考正文（仅保留签名与 token 计费）。
+    pub fn set_omit_thinking_display(&mut self, omit: bool) {
+        self.omit_thinking_display = omit;
+    }
+
+    /// 设置是否在 OpenAI / Responses 等副入口同样隐藏 Kiro 私有计费与隐藏提示词输入膨胀。
+    pub fn set_hide_kiro_internals(&mut self, hide: bool) {
+        self.hide_kiro_internals = hide;
+    }
+
+    /// 启用实时流式散文 prefill 的首部去重器：仅在前几个字节疑似回声 prefill 时极短缓冲，
+    /// 一旦首字不重合立即 0ms 透传。
+    pub fn set_streaming_prefill(&mut self, prefill: String) {
+        if !prefill.is_empty() {
+            self.streaming_prefill = Some(StreamingPrefillStripper::new(prefill));
+        }
+    }
+
+    /// 是否运行在严格 Anthropic 公网表面（用于流式帧节奏平滑与协议严格化）。
+    pub fn is_anthropic_strict(&self) -> bool {
+        self.anthropic_strict
+    }
+
+    /// 若因 `stop_sequences` 或 `max_tokens` 已触发提前终止，上游流循环应立即停止读取并进入收尾。
+    pub fn should_abort_upstream(&self) -> bool {
+        self.aborted_early
+    }
+
     /// 解析 Anthropic 口径的 `(uncached_input, cache_write, cache_read)`。
     ///
-    /// 输入总量优先取 `metadataEvent.tokenUsage`，缺失时取 contextUsage/请求估算。
-    /// 固定模式始终按配置比例重分输入；原版模式保留 provider 的输入分类。
+    /// 严格 Anthropic 模式及隐藏内部字段模式下仅以客户端实际请求内容（与 `count_tokens` 同一口径）
+    /// 作为输入总量，避免上游隐藏 IDE 系统提示导致的 `contextUsageEvent` 虚高膨胀。
     pub fn resolved_usage(&self) -> (i32, i32, i32) {
+        if self.anthropic_strict || self.hide_kiro_internals {
+            return self.cache_usage.split_against_total(self.input_tokens);
+        }
+
         if let Some(usage) = self.provider_token_usage {
             let usage = usage.sanitized();
             return self.cache_usage.classify_provider_input(
@@ -1708,8 +1901,26 @@ impl StreamContext {
         self.cache_usage.split_against_total(total_real)
     }
 
+    /// 严格模式下综合 `max_tokens` 预算与终止原因计算 `(output_tokens, thinking_tokens)`。
+    pub fn resolved_strict_output_and_thinking_tokens(&self) -> (i32, i32) {
+        let raw_total = self.output_tokens.max(1);
+        let raw_thinking = self
+            .emitted_thinking_tokens_cached
+            .saturating_add(self.emitted_redacted_thinking_tokens);
+        let stop_reason = self.state_manager.get_stop_reason();
+        clamp_strict_output_and_thinking_tokens(
+            raw_total,
+            raw_thinking,
+            self.max_tokens_budget,
+            &stop_reason,
+        )
+    }
+
     /// 精确 provider 输出 token 优先，否则返回流内容的本地估算。
     pub fn resolved_output_tokens(&self) -> i32 {
+        if self.anthropic_strict {
+            return self.resolved_strict_output_and_thinking_tokens().0;
+        }
         self.provider_token_usage
             .map(|usage| usage.sanitized().output_tokens)
             .unwrap_or(self.output_tokens)
@@ -1740,10 +1951,12 @@ impl StreamContext {
         tool_name_map: HashMap<String, String>,
         known_tool_names: std::collections::HashSet<String>,
     ) -> Self {
+        let model_str = model.into();
         Self {
             state_manager: SseStateManager::new(),
-            model: model.into(),
-            message_id: format!("msg_{}", Uuid::new_v4().to_string().replace('-', "")),
+            response_model: model_str.clone(),
+            model: model_str,
+            message_id: super::protocol::generate_message_id(),
             input_tokens,
             context_input_tokens: None,
             provider_token_usage: None,
@@ -1756,6 +1969,7 @@ impl StreamContext {
             thinking_enabled,
             stream_native_reasoning: false,
             thinking_buffer: String::new(),
+            accumulated_thinking_text: String::new(),
             invoke_sniffer: InvokeSniffer::default(),
             in_thinking_block: false,
             thinking_extracted: false,
@@ -1779,6 +1993,24 @@ impl StreamContext {
             returned_thinking_chars: 0,
             refusal_info: None,
             emitted_visible_output: false,
+            anthropic_strict: false,
+            service_tier: "standard",
+            tool_id_mapper: None,
+            sig_authority: None,
+            stop_matcher: super::protocol::StopSequenceMatcher::default(),
+            max_tokens_budget: None,
+            emitted_text_cumulative: String::new(),
+            emitted_text_tokens_cached: 0,
+            emitted_thinking_cumulative: String::new(),
+            emitted_thinking_tokens_cached: 0,
+            native_sig_thinking_tokens_floor: 0,
+            emitted_redacted_thinking_tokens: 0,
+            disable_parallel_tool_use: false,
+            emitted_tool_count: 0,
+            aborted_early: false,
+            omit_thinking_display: false,
+            hide_kiro_internals: false,
+            streaming_prefill: None,
         }
     }
 
@@ -1790,9 +2022,6 @@ impl StreamContext {
     /// 记录上游实际返回的思考形式与字符数（优先级：native > redacted > tag > suppressed）。
     fn record_returned_thinking(&mut self, mode: &'static str, text: &str) {
         let chars = text.chars().count() as u64;
-        if chars == 0 {
-            return;
-        }
         self.returned_thinking_chars = self.returned_thinking_chars.saturating_add(chars);
         let priority = |m: &str| -> u8 {
             use crate::admin::trace_db::returned_thinking_mode as rtm;
@@ -1856,7 +2085,7 @@ impl StreamContext {
 
     /// 为同一条 SSE 流切换到回退模型做准备：
     /// - 若前一次尝试已打开 thinking 块，先补发 `signature_delta` 与 `content_block_stop` 合法闭合；
-    /// - 清空单次尝试状态，保留 `message_start`、`next_block_index`（单调递增）以及已打开的空文本块。
+    /// - 清空单次尝试状态，保留 `message_start`、`response_model`、`next_block_index`（单调递增）。
     pub fn prepare_for_refusal_fallback(
         &mut self,
         fallback_model: String,
@@ -1869,31 +2098,28 @@ impl StreamContext {
             if let Some(thinking_index) = self.thinking_block_index {
                 let remaining = std::mem::take(&mut self.thinking_buffer);
                 if !remaining.is_empty() {
+                    self.accumulated_thinking_text.push_str(&remaining);
                     events.push(self.create_thinking_delta_event(thinking_index, &remaining));
                 }
-                events.push(self.create_thinking_delta_event(thinking_index, ""));
-                events.push(self.create_signature_delta_event(thinking_index));
-                if let Some(stop_event) = self
-                    .state_manager
-                    .handle_content_block_stop(thinking_index)
-                {
-                    events.push(stop_event);
-                }
+                events.extend(self.finalize_and_close_thinking_block(thinking_index));
             }
             self.in_thinking_block = false;
         } else if self.is_thinking_block_open() {
             events.extend(self.close_open_thinking_block());
         }
 
+        // 更新内部上游模型用于上下文窗口换算；不修改 `response_model` 以免向客户端泄露回退模型。
         self.model = fallback_model;
         self.tool_name_map = tool_name_map;
         self.known_tool_names = known_tool_names;
         self.set_invoke_tool_schemas(invoke_tool_schemas);
         self.thinking_buffer.clear();
+        self.accumulated_thinking_text.clear();
         self.in_thinking_block = false;
         self.thinking_extracted = false;
         self.thinking_block_index = None;
         self.pending_thinking_signature = None;
+        self.native_sig_thinking_tokens_floor = 0;
         self.strip_thinking_leading_newline = false;
         self.invoke_sniffer = InvokeSniffer::default();
         self.repeat_guard_last_line.clear();
@@ -1931,13 +2157,10 @@ impl StreamContext {
     }
 
     /// 按上游原生 metadataEvent.stopReason 决定终止原因（M2 / L2 / M5）。
-    ///
-    /// - `MAX_TOKENS` → `max_tokens`；`MODEL_CONTEXT_WINDOW_EXCEEDED` → `model_context_window_exceeded`；
-    /// - 上游明确给出其他原因（如 END_TURN / TOOL_USE）时，不再用 100% contextUsage 覆盖；
-    /// - 没有原生信号时，contextUsage 100% 仍回退为 `model_context_window_exceeded`（原行为）。
-    ///
-    /// 拒答等已设置的终态由 `set_stop_reason` 自身保护。
     fn apply_native_stop_reason(&mut self) {
+        if self.aborted_early {
+            return;
+        }
         let native = self.native_stop_reason.as_deref().map(str::to_ascii_uppercase);
         match native.as_deref() {
             Some("MAX_TOKENS") => self.state_manager.set_stop_reason("max_tokens"),
@@ -1954,6 +2177,33 @@ impl StreamContext {
 
     /// 生成 message_start 事件
     pub fn create_message_start_event(&self) -> serde_json::Value {
+        if self.anthropic_strict {
+            let (input, creation, read) = self.cache_usage.split_against_total(self.input_tokens);
+            let (e5, e1) = self.cache_usage.split_creation_ttls(creation);
+            let usage = super::protocol::build_usage_json(
+                input,
+                1,
+                creation,
+                read,
+                e5,
+                e1,
+                self.service_tier,
+            );
+            return json!({
+                "type": "message_start",
+                "message": {
+                    "id": self.message_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": self.response_model,
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": usage
+                }
+            });
+        }
+
         let mut event = json!({
             "type": "message_start",
             "message": {
@@ -1961,7 +2211,7 @@ impl StreamContext {
                 "type": "message",
                 "role": "assistant",
                 "content": [],
-                "model": self.model,
+                "model": self.response_model,
                 "stop_reason": null,
                 "stop_sequence": null,
                 "usage": {
@@ -1984,10 +2234,10 @@ impl StreamContext {
         event
     }
 
-    /// 生成初始事件序列 (message_start + 文本块 start)
+    /// 生成初始事件序列
     ///
-    /// 当 thinking 启用时，不在初始化时创建文本块，而是等到实际收到内容时再创建。
-    /// 这样可以确保 thinking 块（索引 0）在文本块（索引 1）之前。
+    /// 严格 Anthropic 模式下仅发送 `message_start`，首个内容块按实际到达的类型
+    /// （`thinking` / `text` / `tool_use`）惰性创建，避免纯 `tool_use` 前出现空 `text` 块。
     pub fn generate_initial_events(&mut self) -> Vec<SseEvent> {
         let mut events = Vec::new();
 
@@ -1997,13 +2247,18 @@ impl StreamContext {
             events.push(event);
         }
 
-        // 如果启用了 thinking，不在这里创建文本块
-        // thinking 块和文本块会在 process_content_with_thinking 中按正确顺序创建
+        // 严格 Anthropic 模式：在 message_start 后立即发出官方 `ping` 事件，
+        // 内容块按实际到达类型（`thinking` / `text` / `tool_use`）惰性创建。
+        if self.anthropic_strict {
+            events.push(SseEvent::new("ping", json!({ "type": "ping" })));
+            return events;
+        }
+        // 非严格模式启用 thinking 时仍惰性创建内容块
         if self.thinking_enabled {
             return events;
         }
 
-        // 创建初始文本块（仅在未启用 thinking 时）
+        // 兼容既有非严格单测：未启用 thinking 时预创建初始文本块
         let text_block_index = self.state_manager.next_block_index();
         self.text_block_index = Some(text_block_index);
         let text_block_events = self.state_manager.handle_content_block_start(
@@ -2025,6 +2280,9 @@ impl StreamContext {
 
     /// 处理 Kiro 事件并转换为 Anthropic SSE 事件
     pub fn process_kiro_event(&mut self, event: &Event) -> Vec<SseEvent> {
+        if self.aborted_early {
+            return Vec::new();
+        }
         match event {
             Event::AssistantResponse(resp) => self.process_assistant_response(&resp.content),
             Event::ToolUse(tool_use) => self.process_tool_use(tool_use),
@@ -2124,6 +2382,11 @@ impl StreamContext {
         // 半个标签，直接返回；后续 token 估算与文本处理都用过滤后内容
         // （被剥离的 XML 因此不计入 output_tokens）。
         let content = self.tool_use_xml_filter.filter(content);
+        let content = if let Some(ref mut stripper) = self.streaming_prefill {
+            stripper.push(&content)
+        } else {
+            content
+        };
         if content.is_empty() {
             return Vec::new();
         }
@@ -2134,8 +2397,10 @@ impl StreamContext {
             events.extend(self.close_open_thinking_block());
         }
 
-        // 估算 tokens
-        self.output_tokens += estimate_tokens(content);
+        // 估算 tokens（非严格模式沿用旧估算；严格模式在最终出口按单调分词器精确统计）
+        if !self.anthropic_strict {
+            self.output_tokens += estimate_tokens(content);
+        }
 
         // 如果启用了thinking，需要处理thinking块
         if self.thinking_enabled {
@@ -2149,6 +2414,106 @@ impl StreamContext {
         events
     }
 
+    fn build_thinking_block_start_payload(&self, index: i32) -> serde_json::Value {
+        if self.anthropic_strict {
+            json!({
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {
+                    "type": "thinking",
+                    "thinking": "",
+                    "signature": ""
+                }
+            })
+        } else {
+            json!({
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {
+                    "type": "thinking",
+                    "thinking": ""
+                }
+            })
+        }
+    }
+
+    /// 计算当前 thinking 块的最终签名并闭合块。
+    ///
+    /// - 若配置了 `sig_authority`（严格 Anthropic 公网模式），统一签发无 Bedrock/Kiro 标记的 1P 格式
+    ///   Protobuf HMAC-SHA256 签名（不透传携带 `hdr.f2=1` 或 12 位 AWS 账号的上游原生签名），
+    ///   按原始思考长度线性缩放密文体积，并绑定客户端可见文本（`display="omitted"` 时绑定 `""`）；
+    /// - 严格模式下绝不发送冗余的空 `thinking_delta: ""`。
+    fn finalize_and_close_thinking_block(&mut self, index: i32) -> Vec<SseEvent> {
+        let thinking_text = std::mem::take(&mut self.accumulated_thinking_text);
+        let native_sig = self.pending_thinking_signature.take();
+        let signature = if let Some(ref auth) = self.sig_authority {
+            let family = super::protocol::model_family_for_signature(&self.response_model);
+            let true_tok = super::protocol::estimate_true_thinking_tokens(
+                &self.response_model,
+                &thinking_text,
+                native_sig.as_deref(),
+            );
+            if self.anthropic_strict && true_tok > 0 {
+                self.native_sig_thinking_tokens_floor =
+                    self.native_sig_thinking_tokens_floor.saturating_add(true_tok);
+            }
+            let sealed_tok = if true_tok > 0 {
+                let capped = match self.max_tokens_budget {
+                    Some(b) => true_tok.min(b.max(1)),
+                    None => true_tok,
+                };
+                Some(capped as u32)
+            } else {
+                None
+            };
+            let bound_text = if self.omit_thinking_display {
+                ""
+            } else {
+                thinking_text.as_str()
+            };
+            let native_pair = native_sig
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|sig| (thinking_text.as_str(), sig));
+            auth.sign_thinking_with_raw_and_native_tokens(
+                bound_text,
+                &thinking_text,
+                native_pair,
+                sealed_tok,
+                &family,
+            )
+        } else {
+            native_sig.unwrap_or_else(|| THINKING_SIGNATURE_PLACEHOLDER.to_string())
+        };
+
+        let mut events = Vec::new();
+        if !self.anthropic_strict {
+            events.push(self.create_thinking_delta_event(index, ""));
+        }
+        events.push(self.create_signature_delta_event_with(index, &signature));
+        if let Some(stop_event) = self.state_manager.handle_content_block_stop(index) {
+            events.push(stop_event);
+        }
+        events
+    }
+
+    fn emit_thinking_text(&mut self, index: i32, text: &str) -> Vec<SseEvent> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        self.accumulated_thinking_text.push_str(text);
+        self.emitted_thinking_cumulative.push_str(text);
+        if self.anthropic_strict {
+            let delta = crate::token::count_tokens_for_model(&self.model, text) as i32;
+            self.output_tokens += delta;
+            self.emitted_thinking_tokens_cached += delta;
+        }
+        if self.omit_thinking_display {
+            return Vec::new();
+        }
+        vec![self.create_thinking_delta_event(index, text)]
+    }
+
     /// 处理包含thinking块的内容
     fn process_content_with_thinking(&mut self, content: &str) -> Vec<SseEvent> {
         let mut events = Vec::new();
@@ -2157,9 +2522,10 @@ impl StreamContext {
         self.thinking_buffer.push_str(content);
 
         loop {
+            if self.aborted_early {
+                break;
+            }
             if !self.in_thinking_block && !self.thinking_extracted {
-                // M1：只有回复开头（去掉前导空白后）的 <thinking> 才是思考块。
-                // 开头已经是正文时，后面出现的字面 <thinking> 一律按正文输出。
                 let head = self.thinking_buffer.trim_start();
                 if !head.is_empty()
                     && !head.starts_with("<thinking>")
@@ -2168,43 +2534,30 @@ impl StreamContext {
                     self.thinking_extracted = true;
                     continue;
                 }
-                // 查找 <thinking> 开始标签（跳过被反引号包裹的）
                 if let Some(start_pos) = find_real_thinking_start_tag(&self.thinking_buffer)
                     .filter(|&pos| self.thinking_buffer[..pos].trim().is_empty())
                 {
-                    // 发送 <thinking> 之前的内容作为 text_delta
-                    // 注意：如果前面只是空白字符（如 adaptive 模式返回的 \n\n），则跳过，
-                    // 避免在 thinking 块之前产生无意义的 text 块导致客户端解析失败
                     let before_thinking = self.thinking_buffer[..start_pos].to_string();
                     if !before_thinking.is_empty() && !before_thinking.trim().is_empty() {
                         events.extend(self.create_text_delta_events(&before_thinking));
                     }
 
-                    // 进入 thinking 块
                     self.in_thinking_block = true;
                     self.strip_thinking_leading_newline = true;
+                    self.accumulated_thinking_text.clear();
                     self.thinking_buffer =
                         self.thinking_buffer[start_pos + "<thinking>".len()..].to_string();
 
-                    // 创建 thinking 块的 content_block_start 事件
                     let thinking_index = self.state_manager.next_block_index();
                     self.thinking_block_index = Some(thinking_index);
+                    let payload = self.build_thinking_block_start_payload(thinking_index);
                     let start_events = self.state_manager.handle_content_block_start(
                         thinking_index,
                         "thinking",
-                        json!({
-                            "type": "content_block_start",
-                            "index": thinking_index,
-                            "content_block": {
-                                "type": "thinking",
-                                "thinking": ""
-                            }
-                        }),
+                        payload,
                     );
                     events.extend(start_events);
                 } else {
-                    // 没有找到 <thinking>，检查是否可能是部分标签
-                    // 保留可能是部分标签的内容
                     let target_len = self
                         .thinking_buffer
                         .len()
@@ -2212,11 +2565,6 @@ impl StreamContext {
                     let safe_len = find_char_boundary(&self.thinking_buffer, target_len);
                     if safe_len > 0 {
                         let safe_content = self.thinking_buffer[..safe_len].to_string();
-                        // 如果 thinking 尚未提取，且安全内容只是空白字符，
-                        // 则不发送为 text_delta，继续保留在缓冲区等待更多内容。
-                        // 这避免了 4.6 模型中 <thinking> 标签跨事件分割时，
-                        // 前导空白（如 "\n\n"）被错误地创建为 text 块，
-                        // 导致 text 块先于 thinking 块出现的问题。
                         if !safe_content.is_empty() && !safe_content.trim().is_empty() {
                             events.extend(self.create_text_delta_events(&safe_content));
                             self.thinking_buffer = self.thinking_buffer[safe_len..].to_string();
@@ -2225,21 +2573,16 @@ impl StreamContext {
                     break;
                 }
             } else if self.in_thinking_block {
-                // 剥离 <thinking> 标签后紧跟的换行符（可能跨 chunk）
                 if self.strip_thinking_leading_newline {
                     if self.thinking_buffer.starts_with('\n') {
                         self.thinking_buffer = self.thinking_buffer[1..].to_string();
                         self.strip_thinking_leading_newline = false;
                     } else if !self.thinking_buffer.is_empty() {
-                        // buffer 非空但不以 \n 开头，不再需要剥离
                         self.strip_thinking_leading_newline = false;
                     }
-                    // buffer 为空时保留标志，等待下一个 chunk
                 }
 
-                // 在 thinking 块内，查找 </thinking> 结束标签（跳过被反引号包裹的）
                 if let Some(end_pos) = find_real_thinking_end_tag(&self.thinking_buffer) {
-                    // 提取 thinking 内容
                     let thinking_content = self.thinking_buffer[..end_pos].to_string();
                     if !thinking_content.is_empty() {
                         self.record_returned_thinking(
@@ -2247,41 +2590,21 @@ impl StreamContext {
                             &thinking_content,
                         );
                         if let Some(thinking_index) = self.thinking_block_index {
-                            events.push(
-                                self.create_thinking_delta_event(thinking_index, &thinking_content),
-                            );
+                            events.extend(self.emit_thinking_text(thinking_index, &thinking_content));
                         }
                     }
 
-                    // 结束 thinking 块
                     self.in_thinking_block = false;
                     self.thinking_extracted = true;
 
-                    // 发送空的 thinking_delta 事件，然后发送 content_block_stop 事件
                     if let Some(thinking_index) = self.thinking_block_index {
-                        // 先发送空的 thinking_delta
-                        events.push(self.create_thinking_delta_event(thinking_index, ""));
-                        // signature_delta：满足客户端 thinking 模式下的本地校验
-                        events.push(self.create_signature_delta_event(thinking_index));
-                        // 再发送 content_block_stop
-                        if let Some(stop_event) =
-                            self.state_manager.handle_content_block_stop(thinking_index)
-                        {
-                            events.push(stop_event);
-                        }
+                        events.extend(self.finalize_and_close_thinking_block(thinking_index));
                     }
 
-                    // 剥离 `</thinking>\n\n`（find_real_thinking_end_tag 已确认 \n\n 存在）
-                    self.thinking_buffer =
-                        self.thinking_buffer[end_pos + thinking_end_tag_strip_len(&self.thinking_buffer, end_pos)..]
-                            .to_string();
+                    self.thinking_buffer = self.thinking_buffer
+                        [end_pos + thinking_end_tag_strip_len(&self.thinking_buffer, end_pos)..]
+                        .to_string();
                 } else {
-                    // 没有找到结束标签，发送当前缓冲区内容作为 thinking_delta。
-                    // 保留末尾可能是部分 `</thinking>\n\n` 的内容：
-                    // find_real_thinking_end_tag 要求标签后有 `\n\n` 才返回 Some，
-                    // 因此保留区必须覆盖 `</thinking>\n\n` 的完整长度（13 字节），
-                    // 否则当 `</thinking>` 已在 buffer 但 `\n\n` 尚未到达时，
-                    // 标签的前几个字符会被错误地作为 thinking_delta 发出。
                     let target_len = self
                         .thinking_buffer
                         .len()
@@ -2295,9 +2618,7 @@ impl StreamContext {
                                 &safe_content,
                             );
                             if let Some(thinking_index) = self.thinking_block_index {
-                                events.push(
-                                    self.create_thinking_delta_event(thinking_index, &safe_content),
-                                );
+                                events.extend(self.emit_thinking_text(thinking_index, &safe_content));
                             }
                         }
                         self.thinking_buffer = self.thinking_buffer[safe_len..].to_string();
@@ -2305,7 +2626,6 @@ impl StreamContext {
                     break;
                 }
             } else {
-                // thinking 已提取完成，剩余内容作为 text_delta
                 if !self.thinking_buffer.is_empty() {
                     let remaining = self.thinking_buffer.clone();
                     self.thinking_buffer.clear();
@@ -2319,9 +2639,8 @@ impl StreamContext {
     }
 
     /// 创建 text_delta 事件：thinking / 非 thinking 两条路径和两个端点共用的明文出口。
-    /// 文本先过 [`InvokeSniffer`]（H2）：可能是末尾工具调用的 `<invoke>` 块暂时扣住，其余立即输出。
     fn create_text_delta_events(&mut self, text: &str) -> Vec<SseEvent> {
-        if text.is_empty() {
+        if text.is_empty() || self.aborted_early {
             return Vec::new();
         }
         let outputs = self.invoke_sniffer.push(text, &self.invoke_tool_schemas);
@@ -2332,10 +2651,13 @@ impl StreamContext {
     fn emit_sniffed(&mut self, outputs: Vec<SniffOutput>) -> Vec<SseEvent> {
         let mut events = Vec::new();
         for output in outputs {
+            if self.aborted_early {
+                break;
+            }
             match output {
                 SniffOutput::Text(text) => events.extend(self.emit_text_delta_raw(&text)),
                 SniffOutput::ToolCall { name, input } => {
-                    let id = format!("toolu_{}", Uuid::new_v4().to_string().replace('-', ""));
+                    let id = super::protocol::generate_tool_use_id();
                     let completed =
                         CompletedToolUse::from_kiro(id, &name, input, &self.tool_name_map);
                     events.extend(self.emit_completed_tool_use(completed));
@@ -2345,29 +2667,12 @@ impl StreamContext {
         events
     }
 
-    /// 创建 text_delta 事件（原始逻辑，无嗅探）
-    ///
-    /// 如果文本块尚未创建，会先创建文本块。
-    /// 当发生 tool_use 时，状态机会自动关闭当前文本块；后续文本会自动创建新的文本块继续输出。
-    ///
-    /// 返回值包含可能的 content_block_start 事件和 content_block_delta 事件。
-    /// 复读熔断过滤器：在文本真正吐给客户端之前，逐行检测「同一 stray token 连续复读」。
-    ///
-    /// 工作方式（流式安全，跨 chunk 累计）：
-    /// - 把进来的 `text` 按行切，逐行和上一行（去空白）比较；
-    /// - 只对 `STRAY_INVOKE_TOKENS`（call/count/card）这类退化引导词计数，普通文本一律放行；
-    /// - 同一 stray token 连续重复达到 `REPEAT_GUARD_TRIP_THRESHOLD` 即「跳闸」；
-    /// - 跳闸后：本轮内后续任何文本（含继续复读的 count）一律丢弃，返回空串。
-    ///
-    /// 返回应当继续吐出的文本（跳闸时返回空串）。
     fn repeat_guard_filter(&mut self, text: &str) -> String {
-        // 已跳闸：本轮剩余文本全部丢弃，断雪球。
         if self.repeat_guard_tripped {
             return String::new();
         }
 
         let mut kept = String::new();
-        // 用 split_inclusive 保留换行符，确保放行的正常文本不丢字节。
         for segment in text.split_inclusive('\n') {
             let line = segment.trim();
             if STRAY_INVOKE_TOKENS.contains(&line) {
@@ -2378,15 +2683,11 @@ impl StreamContext {
                     self.repeat_guard_run = 1;
                 }
                 if self.repeat_guard_run >= REPEAT_GUARD_TRIP_THRESHOLD {
-                    // 跳闸：丢弃这一行及本轮后续所有文本。已经放行的 kept 保留
-                    // （阈值内的少量重复无害），但不再追加，并标记 tripped。
                     self.repeat_guard_tripped = true;
                     return kept;
                 }
-                // 阈值内：照常放行（少量引导词重复是正常的）。
                 kept.push_str(segment);
             } else {
-                // 普通文本行（含空行）：重置复读计数，正常放行。
                 if !line.is_empty() {
                     self.repeat_guard_last_line = line.to_string();
                     self.repeat_guard_run = 0;
@@ -2398,35 +2699,130 @@ impl StreamContext {
     }
 
     fn emit_text_delta_raw(&mut self, text: &str) -> Vec<SseEvent> {
-        let mut events = Vec::new();
-
-        // 🛑 复读熔断（root cause: Opus 长上下文退化，把同一 stray token 一行行无限复读）。
-        // 在文本出口处过滤：一旦同一短行连续重复超过阈值，丢弃后续复读文本，
-        // 既不让它喷给客户端、不烧满 max_tokens，也不写进对话历史（断雪球）。
+        if self.aborted_early {
+            return Vec::new();
+        }
         let kept = self.repeat_guard_filter(text);
         if kept.is_empty() {
+            return Vec::new();
+        }
+
+        // 流式 stop_sequences 匹配（带 UTF-8 安全后缀保留缓冲）
+        let (safe_chunk, matched_stop) = if self.stop_matcher.is_active() {
+            let out = self.stop_matcher.push(&kept);
+            (out.emit, out.matched)
+        } else {
+            (kept, None)
+        };
+
+        let events = self.emit_checked_text_chunk(&safe_chunk);
+
+        if let Some(seq) = matched_stop {
+            if !self.aborted_early {
+                self.state_manager.set_stop_reason("stop_sequence");
+                self.state_manager.set_stop_sequence(seq);
+                self.aborted_early = true;
+            }
+        }
+
+        events
+    }
+
+    /// 应用 `max_tokens` 截断预算并输出实际的 `content_block_start` + `text_delta`。
+    fn emit_checked_text_chunk(&mut self, chunk: &str) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+        if chunk.is_empty() || self.aborted_early {
             return events;
         }
-        self.emitted_visible_output = true;
-        let text: &str = &kept;
 
-        // 如果当前 text_block_index 指向的块已经被关闭（例如 tool_use 开始时自动 stop），
-        // 则丢弃该索引并创建新的文本块继续输出，避免 delta 被状态机拒绝导致“吞字”。
+        let to_emit: String = if let Some(budget) = self.max_tokens_budget {
+            let non_text_tokens = self
+                .output_tokens
+                .saturating_sub(self.emitted_text_tokens_cached)
+                .max(0);
+            // 上游 Kiro 协议不接收客户端 `max_tokens`，高强度思考时内部推理可能超过客户端 `max_tokens`；
+            // 可见正文截断仅扣除可见非文本块（如 tool_use 参数），防止上游不受控的思考长度吞掉全部可见回答。
+            let thinking_tokens = self
+                .emitted_thinking_tokens_cached
+                .saturating_add(self.emitted_redacted_thinking_tokens);
+            let visible_non_text_tokens = non_text_tokens.saturating_sub(thinking_tokens).max(0);
+            let chunk_upper = (chunk.len() as i32).saturating_mul(2).max(16);
+            if visible_non_text_tokens
+                .saturating_add(self.emitted_text_tokens_cached)
+                .saturating_add(chunk_upper)
+                < budget
+            {
+                let delta_toks = crate::token::count_tokens_for_model(&self.model, chunk) as i32;
+                self.emitted_text_cumulative.push_str(chunk);
+                self.emitted_text_tokens_cached =
+                    self.emitted_text_tokens_cached.saturating_add(delta_toks);
+                self.output_tokens =
+                    non_text_tokens.saturating_add(self.emitted_text_tokens_cached);
+                chunk.to_string()
+            } else {
+                let mut candidate = self.emitted_text_cumulative.clone();
+                candidate.push_str(chunk);
+                let candidate_tokens =
+                    crate::token::count_tokens_for_model(&self.model, &candidate) as i32;
+                if visible_non_text_tokens.saturating_add(candidate_tokens) > budget {
+                    let allowed_text_tokens = budget.saturating_sub(visible_non_text_tokens).max(0);
+                    let (truncated, _) = super::protocol::truncate_text_to_token_budget(
+                        &candidate,
+                        allowed_text_tokens,
+                    );
+                    let already = self.emitted_text_cumulative.len().min(truncated.len());
+                    let delta = truncated[already..].to_string();
+                    self.emitted_text_cumulative = truncated;
+                    let final_text_tokens = crate::token::count_tokens_for_model(
+                        &self.model,
+                        &self.emitted_text_cumulative,
+                    ) as i32;
+                    self.emitted_text_tokens_cached = final_text_tokens;
+                    self.output_tokens = non_text_tokens.saturating_add(final_text_tokens);
+                    self.state_manager.set_stop_reason("max_tokens");
+                    self.aborted_early = true;
+                    delta
+                } else {
+                    self.emitted_text_cumulative = candidate;
+                    self.emitted_text_tokens_cached = candidate_tokens;
+                    self.output_tokens = non_text_tokens.saturating_add(candidate_tokens);
+                    chunk.to_string()
+                }
+            }
+        } else {
+            if self.anthropic_strict {
+                let non_text_tokens = self
+                    .output_tokens
+                    .saturating_sub(self.emitted_text_tokens_cached)
+                    .max(0);
+                let delta_toks = crate::token::count_tokens_for_model(&self.model, chunk) as i32;
+                self.emitted_text_cumulative.push_str(chunk);
+                self.emitted_text_tokens_cached =
+                    self.emitted_text_tokens_cached.saturating_add(delta_toks);
+                self.output_tokens =
+                    non_text_tokens.saturating_add(self.emitted_text_tokens_cached);
+            }
+            chunk.to_string()
+        };
+
+        if to_emit.is_empty() {
+            return events;
+        }
+
+        self.emitted_visible_output = true;
+
         if let Some(idx) = self.text_block_index {
             if !self.state_manager.is_block_open_of_type(idx, "text") {
                 self.text_block_index = None;
             }
         }
 
-        // 获取或创建文本块索引
         let text_index = if let Some(idx) = self.text_block_index {
             idx
         } else {
-            // 文本块尚未创建，需要先创建
             let idx = self.state_manager.next_block_index();
             self.text_block_index = Some(idx);
 
-            // 发送 content_block_start 事件
             let start_events = self.state_manager.handle_content_block_start(
                 idx,
                 "text",
@@ -2443,7 +2839,6 @@ impl StreamContext {
             idx
         };
 
-        // 发送 content_block_delta 事件
         if let Some(delta_event) = self.state_manager.handle_content_block_delta(
             text_index,
             json!({
@@ -2451,7 +2846,7 @@ impl StreamContext {
                 "index": text_index,
                 "delta": {
                     "type": "text_delta",
-                    "text": text
+                    "text": to_emit
                 }
             }),
         ) {
@@ -2496,18 +2891,12 @@ impl StreamContext {
         let idx = self.state_manager.next_block_index();
         self.thinking_block_index = Some(idx);
         self.thinking_extracted = true;
-        events.extend(self.state_manager.handle_content_block_start(
-            idx,
-            "thinking",
-            json!({
-                "type": "content_block_start",
-                "index": idx,
-                "content_block": {
-                    "type": "thinking",
-                    "thinking": ""
-                }
-            }),
-        ));
+        self.accumulated_thinking_text.clear();
+        let payload = self.build_thinking_block_start_payload(idx);
+        events.extend(
+            self.state_manager
+                .handle_content_block_start(idx, "thinking", payload),
+        );
         events
     }
 
@@ -2518,19 +2907,7 @@ impl StreamContext {
         if !self.state_manager.is_block_open_of_type(idx, "thinking") {
             return Vec::new();
         }
-
-        let signature = self
-            .pending_thinking_signature
-            .take()
-            .unwrap_or_else(|| THINKING_SIGNATURE_PLACEHOLDER.to_string());
-        let mut events = vec![
-            self.create_thinking_delta_event(idx, ""),
-            self.create_signature_delta_event_with(idx, &signature),
-        ];
-        if let Some(stop_event) = self.state_manager.handle_content_block_stop(idx) {
-            events.push(stop_event);
-        }
-        events
+        self.finalize_and_close_thinking_block(idx)
     }
 
     fn process_reasoning_content(
@@ -2539,21 +2916,36 @@ impl StreamContext {
     ) -> Vec<SseEvent> {
         use crate::admin::trace_db::returned_thinking_mode as rtm;
 
+        let has_text = reasoning.text.as_deref().is_some_and(|t| !t.is_empty());
+        let has_redacted = reasoning
+            .redacted_content
+            .as_deref()
+            .is_some_and(|r| !r.is_empty());
+        let has_sig = reasoning
+            .signature
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+
         if !self.thinking_enabled && !self.stream_native_reasoning {
             if let Some(text) = reasoning.text.as_deref()
                 && !text.is_empty()
             {
-                self.output_tokens += estimate_tokens(text);
+                if !self.anthropic_strict {
+                    self.output_tokens += estimate_tokens(text);
+                }
                 self.record_returned_thinking(rtm::SUPPRESSED, text);
             }
             if let Some(redacted) = reasoning.redacted_content.as_deref()
                 && !redacted.is_empty()
             {
-                self.output_tokens += 8;
+                if !self.anthropic_strict {
+                    self.output_tokens += 8;
+                }
                 self.record_returned_thinking(rtm::SUPPRESSED, redacted);
             }
-            // Count upstream work, but never expose suppressed reasoning as
-            // ordinary text, including reasoning-only responses.
+            if !has_text && !has_redacted && has_sig {
+                self.record_returned_thinking(rtm::SUPPRESSED, "");
+            }
             return Vec::new();
         }
 
@@ -2569,12 +2961,20 @@ impl StreamContext {
             && !text.is_empty()
         {
             self.thinking_extracted = true;
-            self.output_tokens += estimate_tokens(text);
+            if !self.anthropic_strict {
+                self.output_tokens += estimate_tokens(text);
+            }
             self.record_returned_thinking(rtm::NATIVE, text);
             events.extend(self.ensure_thinking_block());
             if let Some(idx) = self.thinking_block_index {
-                events.push(self.create_thinking_delta_event(idx, text));
+                events.extend(self.emit_thinking_text(idx, text));
             }
+        } else if has_sig && !has_redacted {
+            // 上游省略了可见 reasoning.text（如 Claude 4.7/5.5 omitted display）仅下发 signature：
+            // 立即打开空 thinking 块以便后续签发 signature_delta + content_block_stop，避免签名丢失。
+            self.thinking_extracted = true;
+            self.record_returned_thinking(rtm::NATIVE, "");
+            events.extend(self.ensure_thinking_block());
         }
 
         if let Some(redacted) = reasoning.redacted_content.as_deref()
@@ -2582,6 +2982,8 @@ impl StreamContext {
         {
             self.thinking_extracted = true;
             self.output_tokens += 8;
+            self.emitted_redacted_thinking_tokens =
+                self.emitted_redacted_thinking_tokens.saturating_add(8);
             self.record_returned_thinking(rtm::REDACTED, redacted);
             events.extend(self.create_redacted_thinking_events(redacted));
         }
@@ -2627,20 +3029,6 @@ impl StreamContext {
         )
     }
 
-    /// 创建 signature_delta 事件
-    ///
-    /// Anthropic 协议下 thinking 块流式结束前必须发一个 signature_delta，
-    /// SDK 会把它聚合到 thinking 块的 `signature` 字段。客户端在下一轮把
-    /// assistant 消息回传时本地校验 thinking 块必须带非空 signature，否则抛出
-    /// `The content[].thinking in the thinking mode must be passed back to the API`。
-    ///
-    /// 上游 Kiro 不是 Anthropic 服务端，不会下发真实签名，因此这里发一个非空
-    /// 占位字符串以满足客户端本地校验。该字段不参与转发回 Kiro 的逻辑
-    /// （converter 只读 `block.thinking`，不读 signature）。
-    fn create_signature_delta_event(&self, index: i32) -> SseEvent {
-        self.create_signature_delta_event_with(index, THINKING_SIGNATURE_PLACEHOLDER)
-    }
-
     fn create_signature_delta_event_with(&self, index: i32, signature: &str) -> SseEvent {
         SseEvent::new(
             "content_block_delta",
@@ -2656,10 +3044,13 @@ impl StreamContext {
     }
 
     /// 统一的工具调用流式发出口：结构化 `toolUseEvent` 与 `<invoke>` 文本捞回都经此发出。
-    ///
-    /// 块索引按 `completed.id` 复用/分配（结构化按 tool_use_id 复用；invoke 合成用新 id 故新分配），
-    /// 依次发 `content_block_start{name, input:{}}` → 单个完整 `input_json_delta` → `content_block_stop`。
     fn emit_completed_tool_use(&mut self, completed: CompletedToolUse) -> Vec<SseEvent> {
+        if self.disable_parallel_tool_use
+            && self.emitted_tool_count >= 1
+            && !self.tool_block_indices.contains_key(&completed.id)
+        {
+            return Vec::new();
+        }
         let (block_index, mut events) = self.start_tool_use(&completed.id, &completed.name);
         events.extend(self.emit_tool_input_fragment(block_index, &completed.input.to_string()));
         if let Some(stop_event) = self.state_manager.handle_content_block_stop(block_index) {
@@ -2668,13 +3059,20 @@ impl StreamContext {
         events
     }
 
-    fn start_tool_use(&mut self, id: &str, name: &str) -> (i32, Vec<SseEvent>) {
+    fn start_tool_use(&mut self, kiro_id: &str, name: &str) -> (i32, Vec<SseEvent>) {
         self.emitted_visible_output = true;
-        if let Some(&index) = self.tool_block_indices.get(id) {
+        if let Some(&index) = self.tool_block_indices.get(kiro_id) {
             return (index, Vec::new());
         }
         let block_index = self.state_manager.next_block_index();
-        self.tool_block_indices.insert(id.to_string(), block_index);
+        self.tool_block_indices
+            .insert(kiro_id.to_string(), block_index);
+        self.emitted_tool_count += 1;
+        let client_id = self
+            .tool_id_mapper
+            .as_ref()
+            .map(|m| m.to_client_id(kiro_id))
+            .unwrap_or_else(|| kiro_id.to_string());
         let events = self.state_manager.handle_content_block_start(
             block_index,
             "tool_use",
@@ -2683,7 +3081,7 @@ impl StreamContext {
                 "index": block_index,
                 "content_block": {
                     "type": "tool_use",
-                    "id": id,
+                    "id": client_id,
                     "name": name,
                     "input": {}
                 }
@@ -2720,6 +3118,14 @@ impl StreamContext {
         &mut self,
         tool_use: &crate::kiro::model::events::ToolUseEvent,
     ) -> Vec<SseEvent> {
+        // 禁止并行工具调用时忽略同一轮内的第 2 个及以后新 tool_use。
+        if self.disable_parallel_tool_use
+            && self.emitted_tool_count >= 1
+            && !self.tool_block_indices.contains_key(&tool_use.tool_use_id)
+        {
+            return Vec::new();
+        }
+
         let mut events = Vec::new();
 
         self.state_manager.set_has_tool_use(true);
@@ -2728,14 +3134,9 @@ impl StreamContext {
             events.extend(self.close_open_thinking_block());
         }
 
-        // H2：本轮有原生 tool_use。识别器扣住的文本按原顺序放出，之后的 `<invoke>` 文本不再合成。
         let held = self.invoke_sniffer.abandon();
         events.extend(self.emit_sniffed(held));
 
-        // tool_use 必须发生在 thinking 结束之后。
-        // 但当 `</thinking>` 后面没有 `\n\n`（例如紧跟 tool_use 或流结束）时，
-        // thinking 结束标签会滞留在 thinking_buffer，导致后续 flush 时把 `</thinking>` 当作内容输出。
-        // 这里在开始 tool_use block 前做一次“边界场景”的结束标签识别与过滤。
         if self.thinking_enabled && self.in_thinking_block {
             if let Some(end_pos) = find_real_thinking_end_tag_at_buffer_end(&self.thinking_buffer) {
                 let thinking_content = self.thinking_buffer[..end_pos].to_string();
@@ -2745,30 +3146,17 @@ impl StreamContext {
                         &thinking_content,
                     );
                     if let Some(thinking_index) = self.thinking_block_index {
-                        events.push(
-                            self.create_thinking_delta_event(thinking_index, &thinking_content),
-                        );
+                        events.extend(self.emit_thinking_text(thinking_index, &thinking_content));
                     }
                 }
 
-                // 结束 thinking 块
                 self.in_thinking_block = false;
                 self.thinking_extracted = true;
 
                 if let Some(thinking_index) = self.thinking_block_index {
-                    // 先发送空的 thinking_delta
-                    events.push(self.create_thinking_delta_event(thinking_index, ""));
-                    // signature_delta：满足客户端 thinking 模式下的本地校验
-                    events.push(self.create_signature_delta_event(thinking_index));
-                    // 再发送 content_block_stop
-                    if let Some(stop_event) =
-                        self.state_manager.handle_content_block_stop(thinking_index)
-                    {
-                        events.push(stop_event);
-                    }
+                    events.extend(self.finalize_and_close_thinking_block(thinking_index));
                 }
 
-                // 把结束标签后的内容当作普通文本（通常为空或空白）
                 let after_pos = end_pos + "</thinking>".len();
                 let remaining = self.thinking_buffer[after_pos..].trim_start().to_string();
                 self.thinking_buffer.clear();
@@ -2778,9 +3166,6 @@ impl StreamContext {
             }
         }
 
-        // thinking 模式下，process_content_with_thinking 可能会为了探测 `<thinking>` 而暂存一小段尾部文本。
-        // 如果此时直接开始 tool_use，状态机会自动关闭 text block，导致这段"待输出文本"看起来被 tool_use 吞掉。
-        // 约束：只在尚未进入 thinking block、且 thinking 尚未被提取时，将缓冲区当作普通文本 flush。
         if self.thinking_enabled
             && !self.in_thinking_block
             && !self.thinking_extracted
@@ -2842,109 +3227,99 @@ impl StreamContext {
     pub fn generate_final_events(&mut self) -> Vec<SseEvent> {
         let mut events = Vec::new();
 
-        // 收尾：flush <tool_use> XML 过滤器的残留（截断的未闭合块会被丢弃），
-        // 走同一文本路径，交由后续 thinking / invoke 缓冲一并 flush。
-        let leftover = self.tool_use_xml_filter.finish();
-        if !leftover.is_empty() {
-            if self.thinking_enabled {
-                events.extend(self.process_content_with_thinking(&leftover));
-            } else {
-                events.extend(self.create_text_delta_events(&leftover));
+        if !self.aborted_early {
+            let mut leftover = self.tool_use_xml_filter.finish();
+            if let Some(ref mut stripper) = self.streaming_prefill {
+                if !leftover.is_empty() {
+                    leftover = stripper.push(&leftover);
+                }
+                let tail = stripper.finish();
+                if !tail.is_empty() {
+                    leftover.push_str(&tail);
+                }
             }
-        }
+            if !leftover.is_empty() {
+                if self.thinking_enabled {
+                    events.extend(self.process_content_with_thinking(&leftover));
+                } else {
+                    events.extend(self.create_text_delta_events(&leftover));
+                }
+            }
 
-        if self.is_thinking_block_open() && !self.in_thinking_block {
+            if self.is_thinking_block_open() && !self.in_thinking_block {
+                events.extend(self.close_open_thinking_block());
+            }
+
+            if self.thinking_enabled && !self.thinking_buffer.is_empty() {
+                if self.in_thinking_block {
+                    if let Some(end_pos) =
+                        find_real_thinking_end_tag_at_buffer_end(&self.thinking_buffer)
+                    {
+                        let thinking_content = self.thinking_buffer[..end_pos].to_string();
+                        if !thinking_content.is_empty() {
+                            self.record_returned_thinking(
+                                crate::admin::trace_db::returned_thinking_mode::TAG,
+                                &thinking_content,
+                            );
+                            if let Some(thinking_index) = self.thinking_block_index {
+                                events.extend(
+                                    self.emit_thinking_text(thinking_index, &thinking_content),
+                                );
+                            }
+                        }
+
+                        if let Some(thinking_index) = self.thinking_block_index {
+                            events.extend(self.finalize_and_close_thinking_block(thinking_index));
+                        }
+
+                        let after_pos = end_pos + "</thinking>".len();
+                        let remaining = self.thinking_buffer[after_pos..].trim_start().to_string();
+                        self.thinking_buffer.clear();
+                        self.in_thinking_block = false;
+                        self.thinking_extracted = true;
+                        if !remaining.is_empty() {
+                            events.extend(self.create_text_delta_events(&remaining));
+                        }
+                    } else {
+                        let remaining_thinking = self.thinking_buffer.clone();
+                        if !remaining_thinking.is_empty() {
+                            self.record_returned_thinking(
+                                crate::admin::trace_db::returned_thinking_mode::TAG,
+                                &remaining_thinking,
+                            );
+                            if let Some(thinking_index) = self.thinking_block_index {
+                                events.extend(
+                                    self.emit_thinking_text(thinking_index, &remaining_thinking),
+                                );
+                            }
+                        }
+                        self.in_thinking_block = false;
+                        if let Some(thinking_index) = self.thinking_block_index {
+                            events.extend(self.finalize_and_close_thinking_block(thinking_index));
+                        }
+                    }
+                } else {
+                    let buffer_content = self.thinking_buffer.clone();
+                    events.extend(self.create_text_delta_events(&buffer_content));
+                }
+                self.thinking_buffer.clear();
+            }
+
+            let sniffed = self.invoke_sniffer.finish(&self.invoke_tool_schemas);
+            events.extend(self.emit_sniffed(sniffed));
+
+            // 冲刷 stop_matcher 末尾未命中任何停用序列的保留后缀
+            if self.stop_matcher.is_active() && !self.aborted_early {
+                let tail = self.stop_matcher.finish();
+                if !tail.is_empty() {
+                    events.extend(self.emit_checked_text_chunk(&tail));
+                }
+            }
+        } else if self.is_thinking_block_open() {
             events.extend(self.close_open_thinking_block());
         }
 
-        // Flush thinking_buffer 中的剩余内容
-        if self.thinking_enabled && !self.thinking_buffer.is_empty() {
-            if self.in_thinking_block {
-                // 末尾可能残留 `</thinking>`（例如紧跟 tool_use 或流结束），需要在 flush 时过滤掉结束标签。
-                if let Some(end_pos) =
-                    find_real_thinking_end_tag_at_buffer_end(&self.thinking_buffer)
-                {
-                    let thinking_content = self.thinking_buffer[..end_pos].to_string();
-                    if !thinking_content.is_empty() {
-                        self.record_returned_thinking(
-                            crate::admin::trace_db::returned_thinking_mode::TAG,
-                            &thinking_content,
-                        );
-                        if let Some(thinking_index) = self.thinking_block_index {
-                            events.push(
-                                self.create_thinking_delta_event(thinking_index, &thinking_content),
-                            );
-                        }
-                    }
-
-                    // 关闭 thinking 块：先发送空的 thinking_delta，再发送 content_block_stop
-                    if let Some(thinking_index) = self.thinking_block_index {
-                        events.push(self.create_thinking_delta_event(thinking_index, ""));
-                        // signature_delta：满足客户端 thinking 模式下的本地校验
-                        events.push(self.create_signature_delta_event(thinking_index));
-                        if let Some(stop_event) =
-                            self.state_manager.handle_content_block_stop(thinking_index)
-                        {
-                            events.push(stop_event);
-                        }
-                    }
-
-                    // 把结束标签后的内容当作普通文本（通常为空或空白）
-                    let after_pos = end_pos + "</thinking>".len();
-                    let remaining = self.thinking_buffer[after_pos..].trim_start().to_string();
-                    self.thinking_buffer.clear();
-                    self.in_thinking_block = false;
-                    self.thinking_extracted = true;
-                    if !remaining.is_empty() {
-                        events.extend(self.create_text_delta_events(&remaining));
-                    }
-                } else {
-                    // 如果还在 thinking 块内，发送剩余内容作为 thinking_delta
-                    let remaining_thinking = self.thinking_buffer.clone();
-                    if !remaining_thinking.is_empty() {
-                        self.record_returned_thinking(
-                            crate::admin::trace_db::returned_thinking_mode::TAG,
-                            &remaining_thinking,
-                        );
-                    }
-                    if let Some(thinking_index) = self.thinking_block_index {
-                        events.push(
-                            self.create_thinking_delta_event(thinking_index, &remaining_thinking),
-                        );
-                    }
-                    // 关闭 thinking 块：先发送空的 thinking_delta，再发送 content_block_stop
-                    if let Some(thinking_index) = self.thinking_block_index {
-                        // 先发送空的 thinking_delta
-                        events.push(self.create_thinking_delta_event(thinking_index, ""));
-                        // signature_delta：满足客户端 thinking 模式下的本地校验
-                        events.push(self.create_signature_delta_event(thinking_index));
-                        // 再发送 content_block_stop
-                        if let Some(stop_event) =
-                            self.state_manager.handle_content_block_stop(thinking_index)
-                        {
-                            events.push(stop_event);
-                        }
-                    }
-                }
-            } else {
-                // 否则发送剩余内容作为 text_delta
-                let buffer_content = self.thinking_buffer.clone();
-                events.extend(self.create_text_delta_events(&buffer_content));
-            }
-            self.thinking_buffer.clear();
-        }
-
-        // H2：流结束。回复末尾仍成立的 `<invoke>` 块（且本轮没有原生 tool_use）合成为工具调用，
-        // 其余作为正文放出。
-        let sniffed = self.invoke_sniffer.finish(&self.invoke_tool_schemas);
-        events.extend(self.emit_sniffed(sniffed));
-
-        // 收尾检查工具调用累积器：无参工具（0 字节滞留）在此还原为 `{}` 并正常发出；
-        // 累积了非空内容却从未 stop=true 的才是上游中途截断，记为错误。
-        // process_tool_use 中已置位的错误保持不变。
         if self.state_manager.get_stop_reason() == REFUSAL_STOP_REASON {
-            // Refused generation can end in the middle of a tool call. Drop
-            // pending calls rather than recovering them or reporting JSON errors.
             self.tool_json_error = None;
             if self.tool_block_indices.values().any(|index| {
                 self.state_manager.is_block_open_of_type(*index, "tool_use")
@@ -2956,7 +3331,7 @@ impl StreamContext {
                 ));
                 return events;
             }
-        } else if self.tool_json_error.is_none() {
+        } else if !self.aborted_early && self.tool_json_error.is_none() {
             let finished = self.tool_json_accumulator.finish(&self.tool_name_map);
             match finished {
                 Ok(recovered) => {
@@ -2972,40 +3347,107 @@ impl StreamContext {
             }
         }
 
-        // 工具调用 JSON 错误必须直接以异常终态结束，不能先发送正常的
-        // message_delta/message_stop，否则 Responses 等下游会把请求标记为 completed。
         if let Some(err) = &self.tool_json_error {
-            let error_type = err.error_type();
-            let message = err.message();
+            let (error_type, message) = if self.anthropic_strict {
+                ("api_error", "Malformed tool input stream".to_string())
+            } else {
+                (err.error_type(), err.message())
+            };
             events.extend(self.generate_error_events(error_type, &message));
             return events;
         }
 
-        // L5：复读熔断触发过，本轮输出不完整，以可重试的 api_error 终止，不能当正常结束。
         if self.repeat_guard_tripped {
             events.extend(self.generate_error_events("api_error", REPEAT_GUARD_ERROR_MESSAGE));
             return events;
         }
 
-        // M2 / L2 / M5：终止原因以上游原生 stopReason 为准。没有原生截断信号时，只有 thinking 的
-        // 一轮按 end_turn 正常结束，不再伪造 max_tokens，也不补空格正文。
         self.apply_native_stop_reason();
 
-        // 精确 metadata 真值优先；缺失时才使用 contextUsage/估算回退。
-        let (final_input_tokens, cache_creation, cache_read) = self.resolved_usage();
-        let final_output_tokens = self.resolved_output_tokens();
+        if (self.anthropic_strict || self.max_tokens_budget.is_some())
+            && !self.emitted_text_cumulative.is_empty()
+        {
+            let non_text_tokens = self
+                .output_tokens
+                .saturating_sub(self.emitted_text_tokens_cached)
+                .max(0);
+            let exact_text_tokens =
+                crate::token::count_tokens_for_model(&self.model, &self.emitted_text_cumulative)
+                    as i32;
+            self.emitted_text_tokens_cached = exact_text_tokens;
+            self.output_tokens = non_text_tokens.saturating_add(exact_text_tokens);
+        }
 
-        // 生成最终事件（message_delta + message_stop）
+        let mut exact_thinking_tokens = self.emitted_redacted_thinking_tokens;
+        if self.anthropic_strict
+            && (!self.emitted_thinking_cumulative.is_empty()
+                || self.native_sig_thinking_tokens_floor > 0)
+        {
+            let non_thinking_tokens = self
+                .output_tokens
+                .saturating_sub(self.emitted_thinking_tokens_cached)
+                .max(0);
+            let exact_visible_thinking = crate::token::count_tokens_for_model(
+                &self.model,
+                &self.emitted_thinking_cumulative,
+            ) as i32;
+            let effective_thinking =
+                exact_visible_thinking.max(self.native_sig_thinking_tokens_floor);
+            self.emitted_thinking_tokens_cached = effective_thinking;
+            self.output_tokens = non_thinking_tokens.saturating_add(effective_thinking);
+            exact_thinking_tokens = exact_thinking_tokens.saturating_add(effective_thinking);
+        }
+
+        if self.anthropic_strict
+            && self.state_manager.get_stop_reason() != "max_tokens"
+            && self.output_tokens > 0
+        {
+            self.output_tokens = self
+                .output_tokens
+                .saturating_add(crate::token::ASSISTANT_TURN_FRAMING_TOKENS);
+        }
+
+        let (final_input_tokens, cache_creation, cache_read) = self.resolved_usage();
+        let (final_output_tokens, clamped_thinking_tokens) = if self.anthropic_strict {
+            self.resolved_strict_output_and_thinking_tokens()
+        } else {
+            (
+                self.resolved_output_tokens(),
+                exact_thinking_tokens.clamp(0, self.output_tokens.max(0)),
+            )
+        };
+
+        // 严格 Anthropic 模式及隐藏内部字段模式下严禁透传 Kiro 私有 `credit_*` 字段。
+        let metering_for_wire = if self.anthropic_strict || self.hide_kiro_internals {
+            None
+        } else {
+            self.metering.as_ref()
+        };
+
         let mut final_events = self.state_manager.generate_final_events(
             final_input_tokens,
             final_output_tokens,
             cache_creation,
             cache_read,
-            self.metering.as_ref(),
+            metering_for_wire,
         );
         for event in &mut final_events {
-            if event.data.get("usage").is_some() {
-                self.cache_usage.attach_creation_details(&mut event.data["usage"], cache_creation);
+            if let Some(usage) = event.data.get_mut("usage") {
+                if self.anthropic_strict {
+                    self.cache_usage
+                        .attach_creation_details(usage, cache_creation);
+                    usage["service_tier"] = json!(self.service_tier);
+                    if super::protocol::model_emits_output_tokens_details(&self.response_model) {
+                        let thinking_tokens =
+                            clamped_thinking_tokens.clamp(0, final_output_tokens.max(0));
+                        usage["output_tokens_details"] = json!({
+                            "thinking_tokens": thinking_tokens
+                        });
+                    }
+                } else if self.cache_usage.policy.is_some() {
+                    self.cache_usage
+                        .attach_creation_details(usage, cache_creation);
+                }
             }
         }
         events.extend(final_events);
@@ -3025,6 +3467,58 @@ impl StreamContext {
         );
         events
     }
+}
+
+/// 严格 Anthropic 模式下对齐 `output_tokens` 与 `output_tokens_details.thinking_tokens`：
+/// - 未超预算（`raw_total <= budget`）时原样返回 `(raw_total, raw_thinking)`；
+/// - 当上游 Kiro（无 wire 侧 `max_tokens` 限制）产出的内部思考使总 token 超出 `budget` 时：
+///   1) 若 `stop_reason != "max_tokens"` 且可见输出 `< budget`，将 `output_tokens` 压在 `budget - 1`，
+///      避免 `end_turn` / `tool_use` 却 `output_tokens == max_tokens` 的协议矛盾；
+///   2) 优先为实际返回的可见正文/工具调用保留 `visible_tokens`（上限 `75%`），保证下游（如 NewAPI）
+///      计算的 `text_tokens = output_tokens - thinking_tokens` 精确非零。
+pub(crate) fn clamp_strict_output_and_thinking_tokens(
+    raw_total: i32,
+    raw_thinking: i32,
+    budget: Option<i32>,
+    stop_reason: &str,
+) -> (i32, i32) {
+    let raw_total = raw_total.max(0);
+    let raw_thinking = raw_thinking.clamp(0, raw_total);
+    let Some(b) = budget.filter(|&b| b > 0) else {
+        return (raw_total, raw_thinking);
+    };
+    if raw_total <= b {
+        return (raw_total, raw_thinking);
+    }
+
+    let visible_tokens = raw_total.saturating_sub(raw_thinking);
+    let final_output = if stop_reason == "max_tokens" || b <= 1 || visible_tokens >= b {
+        b
+    } else {
+        (b - 1).max(visible_tokens).max(1)
+    };
+
+    if raw_thinking == 0 {
+        return (final_output, 0);
+    }
+
+    let framing = if stop_reason != "max_tokens" {
+        crate::token::ASSISTANT_TURN_FRAMING_TOKENS
+    } else {
+        0
+    };
+    let visible_content = visible_tokens.saturating_sub(framing);
+    if visible_content <= 0 {
+        return (final_output, raw_thinking.min(final_output));
+    }
+
+    let max_reserved_visible = (final_output.saturating_mul(3) / 4).max(1);
+    let reserved_visible = visible_tokens.min(max_reserved_visible);
+    let min_thinking = i32::from(final_output >= 2);
+    let final_thinking = raw_thinking
+        .min(final_output.saturating_sub(reserved_visible))
+        .max(min_thinking);
+    (final_output, final_thinking)
 }
 
 /// 简单的 token 估算（中英文字符混合）
@@ -6386,5 +6880,88 @@ mod tests {
             crate::kiro::model::events::strip_tool_use_xml_leaks(content),
             "  缩进开头\n\n"
         );
+    }
+
+    #[test]
+    fn signature_only_native_reasoning_emits_signed_empty_thinking_block() {
+        use crate::admin::trace_db::returned_thinking_mode as rtm;
+
+        let sig_only = Event::ReasoningContent(crate::kiro::model::events::ReasoningContentEvent {
+            text: None,
+            signature: Some("upstream_native_sig_opaque_payload".to_string()),
+            redacted_content: None,
+        });
+        let mut ctx = fr_ctx(true);
+        let mut all = ctx.generate_initial_events();
+        all.extend(ctx.process_kiro_event(&sig_only));
+        all.extend(ctx.process_assistant_response("最终正文"));
+        all.extend(ctx.generate_final_events());
+
+        assert_eq!(ctx.returned_thinking(), (rtm::NATIVE, 0));
+        assert_eq!(collect_text_content(&all), "最终正文");
+        assert!(all.iter().any(|e| {
+            e.event == "content_block_start"
+                && e.data.pointer("/content_block/type").and_then(|v| v.as_str())
+                    == Some("thinking")
+        }));
+        assert!(all.iter().any(|e| {
+            e.event == "content_block_delta"
+                && e.data.pointer("/delta/type").and_then(|v| v.as_str()) == Some("signature_delta")
+                && e.data
+                    .pointer("/delta/signature")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty())
+        }));
+    }
+
+    #[test]
+    fn strict_streaming_thinking_overflow_preserves_visible_answer_and_text_token_share() {
+        use std::sync::Arc;
+
+        let mapper = Arc::new(crate::anthropic::protocol::ToolIdMapper::new());
+        let auth =
+            Arc::new(crate::anthropic::protocol::ThinkingSignatureAuthority::new_ephemeral());
+        let mut ctx = StreamContext::new_with_thinking(
+            "claude-opus-5.5",
+            32,
+            true,
+            HashMap::new(),
+            std::collections::HashSet::new(),
+        );
+        ctx.configure_anthropic(
+            "claude-opus-5-5".to_string(),
+            mapper,
+            auth,
+            Vec::new(),
+            Some(256),
+            false,
+            "standard",
+        );
+
+        let mut all = ctx.generate_initial_events();
+        // 上游产生 > 256 tokens 的长思考后输出简短可见答案
+        let long_thinking = "Step-by-step prime verification across candidates. ".repeat(80);
+        all.extend(ctx.process_kiro_event(&Event::ReasoningContent(
+            crate::kiro::model::events::ReasoningContentEvent {
+                text: Some(long_thinking),
+                signature: None,
+                redacted_content: None,
+            },
+        )));
+        all.extend(ctx.process_assistant_response("There are 6 primes: 101, 103, 107, 109, 113, 127."));
+        all.extend(ctx.generate_final_events());
+
+        assert_eq!(
+            collect_text_content(&all),
+            "There are 6 primes: 101, 103, 107, 109, 113, 127."
+        );
+        assert_eq!(fr_stop_reason(&all), json!("end_turn"));
+        let md = all.iter().find(|e| e.event == "message_delta").unwrap();
+        let out_tok = md.data["usage"]["output_tokens"].as_i64().unwrap();
+        let think_tok = md.data["usage"]["output_tokens_details"]["thinking_tokens"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(out_tok, 255);
+        assert!(think_tok > 0 && think_tok < out_tok, "think={think_tok}, out={out_tok}");
     }
 }

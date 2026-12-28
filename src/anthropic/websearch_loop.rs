@@ -29,7 +29,6 @@ use tokio::{
     sync::mpsc,
     time::{Duration, Instant, interval_at},
 };
-use uuid::Uuid;
 
 use crate::admin::trace_db::outcome;
 use crate::kiro::model::events::{Event, MeteringEvent, TokenUsage};
@@ -39,10 +38,18 @@ use crate::kiro::provider::KiroProvider;
 use crate::token;
 
 use super::cache_metering::{CacheUsage, SharedCacheMeter};
-use super::converter::{ConversionError, convert_request_with_mode, get_context_window_size};
+use super::converter::{
+    ConversionError, ConversionOptions, ConversionPurpose, convert_request_with_options,
+    get_context_window_size,
+};
 use super::handlers::{
     RequestTracer, TraceUsage, UsageRecordHook, UsageSource, last_attempt_outcome,
-    map_provider_error,
+    map_provider_error, map_provider_error_for_surface,
+};
+use super::protocol::{
+    SharedThinkingSignatureAuthority, SharedToolIdMapper, StopSequenceMatcher, ToolIdMapper,
+    anthropic_error_response, canonical_anthropic_model_id, generate_message_id,
+    generate_request_id, is_anthropic_tool_use_id, model_family_for_signature,
 };
 use super::stream::{CompletedToolUse, REFUSAL_STOP_REASON, SseEvent};
 use super::types::{ErrorResponse, Message, MessagesRequest};
@@ -83,6 +90,8 @@ struct RoundOutcome {
     /// Surfaced out-of-band via render_json's `kiro_thinking` so Anthropic
     /// clients never see (and never replay) an unsigned thinking block.
     thinking: String,
+    /// Upstream native signature accompanying `thinking` from Kiro `reasoningContentEvent`.
+    thinking_signature: Option<String>,
     /// The complete tool_use for this round (name already restored via tool_name_map)
     tool_uses: Vec<CompletedToolUse>,
     /// Actual input tokens computed from contextUsageEvent
@@ -116,18 +125,37 @@ struct RoundOutcome {
 impl RoundOutcome {
     /// 解析本次 provider 调用的 token 用量。固定模式对真实或估算的输入总量
     /// 均重新分类；原版模式仅在 metadata 缺失时使用本轮 CacheMeter 结果。
+    #[cfg_attr(not(test), allow(dead_code))]
     fn resolved_token_usage(
         &self,
         fallback_input_tokens: i32,
         cache_usage: CacheUsage,
     ) -> (TokenUsage, UsageSource) {
-        if let Some(usage) = self.provider_token_usage {
-            let mut usage = usage.sanitized();
-            let (input, creation, read) = cache_usage.classify_provider_input(usage.uncached_input_tokens, usage.cache_write_input_tokens, usage.cache_read_input_tokens);
-            usage.uncached_input_tokens = input;
-            usage.cache_write_input_tokens = creation;
-            usage.cache_read_input_tokens = read;
-            return (usage, UsageSource::resolve(true, &cache_usage));
+        self.resolved_token_usage_for_surface(fallback_input_tokens, cache_usage, false)
+    }
+
+    /// Surface-aware token accounting. In strict Anthropic mode, ignores Kiro's
+    /// inflated upstream context/provider input counts (which include Kiro's hidden
+    /// IDE prompt) and accounts strictly against client-supplied tokens.
+    fn resolved_token_usage_for_surface(
+        &self,
+        fallback_input_tokens: i32,
+        cache_usage: CacheUsage,
+        anthropic_strict: bool,
+    ) -> (TokenUsage, UsageSource) {
+        if !anthropic_strict {
+            if let Some(usage) = self.provider_token_usage {
+                let mut usage = usage.sanitized();
+                let (input, creation, read) = cache_usage.classify_provider_input(
+                    usage.uncached_input_tokens,
+                    usage.cache_write_input_tokens,
+                    usage.cache_read_input_tokens,
+                );
+                usage.uncached_input_tokens = input;
+                usage.cache_write_input_tokens = creation;
+                usage.cache_read_input_tokens = read;
+                return (usage, UsageSource::resolve(true, &cache_usage));
+            }
         }
 
         let mut output = Vec::new();
@@ -143,14 +171,18 @@ impl RoundOutcome {
                 .map(CompletedToolUse::to_anthropic_block),
         );
 
-        // contextUsage 覆盖生成结束后的整个上下文（含本轮输出）。这里逐轮
-        // saturating_add 累加，不扣的话 N 轮会把输出重复放大 N 次。
         let output_tokens = token::estimate_output_tokens(&output);
-        let total_input_tokens = token::input_tokens_excluding_output(
-            self.context_input_tokens,
-            fallback_input_tokens,
-            output_tokens,
-        );
+        let total_input_tokens = if anthropic_strict {
+            fallback_input_tokens.max(1)
+        } else {
+            // contextUsage 覆盖生成结束后的整个上下文（含本轮输出）。这里逐轮
+            // saturating_add 累加，不扣的话 N 轮会把输出重复放大 N 次。
+            token::input_tokens_excluding_output(
+                self.context_input_tokens,
+                fallback_input_tokens,
+                output_tokens,
+            )
+        };
         (
             split_simulated_usage(total_input_tokens, output_tokens, cache_usage),
             UsageSource::resolve(false, &cache_usage),
@@ -286,6 +318,7 @@ async fn decode_round(
 
     let mut text = String::new();
     let mut thinking = String::new();
+    let mut thinking_signature: Option<String> = None;
     // id -> (name, json_buffer), preserving the order of appearance
     let mut buffers: std::collections::HashMap<String, (String, String)> =
         std::collections::HashMap::new();
@@ -338,6 +371,11 @@ async fn decode_round(
                 Event::ReasoningContent(r) => {
                     if let Some(t) = &r.text {
                         thinking.push_str(t);
+                    }
+                    if let Some(sig) = &r.signature
+                        && !sig.is_empty()
+                    {
+                        thinking_signature = Some(sig.clone());
                     }
                 }
                 Event::ToolUse(tu) => {
@@ -452,6 +490,7 @@ async fn decode_round(
     RoundOutcome {
         text,
         thinking,
+        thinking_signature,
         tool_uses,
         context_input_tokens,
         provider_token_usage,
@@ -490,31 +529,65 @@ async fn run_round(
     tracer: &RequestTracer,
     group: Option<&str>,
     tool_compatibility_mode: ToolCompatibilityMode,
+    anthropic_ctx: Option<&WebSearchAnthropicContext>,
 ) -> Result<(RoundOutcome, u64), RoundFailure> {
-    let conversion = match convert_request_with_mode(payload, tool_compatibility_mode) {
+    let strict = anthropic_ctx.is_some();
+    let conv_opts = ConversionOptions {
+        purpose: ConversionPurpose::Generate,
+        tool_id_mapper: anthropic_ctx.map(|c| c.tool_id_mapper.as_ref()),
+        sig_authority: anthropic_ctx.map(|c| c.sig_authority.as_ref()),
+        anthropic_surface: strict,
+        isolate_kiro_identity: strict,
+    };
+    let conversion = match convert_request_with_options(payload, tool_compatibility_mode, conv_opts) {
         Ok(c) => c,
         Err(e) => {
-            let (et, msg) = match &e {
+            let (status, et, msg) = match &e {
                 ConversionError::InvalidModel(reason) => (
-                    "invalid_request_error",
-                    format!("invalid model id: {}", reason),
+                    if strict {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    },
+                    if strict {
+                        "not_found_error"
+                    } else {
+                        "invalid_request_error"
+                    },
+                    if strict {
+                        format!("model: {}", reason)
+                    } else {
+                        format!("invalid model id: {}", reason)
+                    },
                 ),
-                ConversionError::EmptyMessages => {
-                    ("invalid_request_error", "message list is empty".to_string())
-                }
+                ConversionError::EmptyMessages => (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    if strict {
+                        "messages: at least one message is required".to_string()
+                    } else {
+                        "message list is empty".to_string()
+                    },
+                ),
                 ConversionError::InvalidMessageSequence(reason) => (
+                    StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     format!("invalid message sequence: {}", reason),
                 ),
                 ConversionError::UnsupportedToolMapping(reason) => (
+                    StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     format!("unsupported tool mapping: {}", reason),
                 ),
             };
             let error_message = msg.clone();
+            let response = if let Some(ctx) = anthropic_ctx {
+                anthropic_error_response(status, et, &msg, &ctx.request_id)
+            } else {
+                (status, Json(ErrorResponse::new(et, msg))).into_response()
+            };
             return Err(RoundFailure {
-                response: (StatusCode::BAD_REQUEST, Json(ErrorResponse::new(et, msg)))
-                    .into_response(),
+                response,
                 error_type: outcome::BAD_REQUEST,
                 error_message,
                 credential_id: 0,
@@ -542,12 +615,22 @@ async fn run_round(
         Ok(b) => b,
         Err(e) => {
             let error_message = format!("failed to serialize request: {}", e);
-            return Err(RoundFailure {
-                response: (
+            let response = if let Some(ctx) = anthropic_ctx {
+                anthropic_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "api_error",
+                    "Internal server error",
+                    &ctx.request_id,
+                )
+            } else {
+                (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ErrorResponse::new("internal_error", error_message.clone())),
                 )
-                    .into_response(),
+                    .into_response()
+            };
+            return Err(RoundFailure {
+                response,
                 error_type: outcome::UNKNOWN,
                 error_message,
                 credential_id: 0,
@@ -567,8 +650,13 @@ async fn run_round(
             let error_type = last_attempt_outcome(tracer).unwrap_or(outcome::UNKNOWN);
             let error_message = e.to_string();
             let token_usage = split_simulated_usage(fallback_input_tokens, 0, cache_usage);
+            let response = if let Some(ctx) = anthropic_ctx {
+                map_provider_error_for_surface(e, true, &ctx.request_id)
+            } else {
+                map_provider_error(e)
+            };
             return Err(RoundFailure {
-                response: map_provider_error(e),
+                response,
                 error_type,
                 error_message,
                 credential_id: 0,
@@ -601,9 +689,16 @@ async fn run_round(
         // The stream is partial and cannot re-enter the search loop, but any final metadata
         // snapshot/credits observed before the cut still belong to this real provider call.
         let (token_usage, usage_source) =
-            outcome.resolved_token_usage(fallback_input_tokens, cache_usage);
-        return Err(RoundFailure {
-            response: (
+            outcome.resolved_token_usage_for_surface(fallback_input_tokens, cache_usage, strict);
+        let response = if let Some(ctx) = anthropic_ctx {
+            anthropic_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                "Internal server error",
+                &ctx.request_id,
+            )
+        } else {
+            (
                 StatusCode::BAD_GATEWAY,
                 Json(ErrorResponse::new(
                     "upstream_error",
@@ -611,7 +706,10 @@ async fn run_round(
                         .to_string(),
                 )),
             )
-                .into_response(),
+                .into_response()
+        };
+        return Err(RoundFailure {
+            response,
             error_type: outcome::STREAM_INTERRUPTED,
             error_message,
             credential_id,
@@ -627,11 +725,22 @@ async fn run_round(
 /// and appends server_tool_use + web_search_tool_result blocks (Contract A fields) to the presentation.
 ///
 /// `searched` corresponds one-to-one (same order) to `round.tool_uses`; the search has already been completed.
+#[cfg_attr(not(test), allow(dead_code))]
 fn append_search_round(
     payload: &mut MessagesRequest,
     round: &RoundOutcome,
     searched: &[Option<WebSearchResults>],
     presentation: &mut Vec<Value>,
+) {
+    append_search_round_for_surface(payload, round, searched, presentation, false);
+}
+
+fn append_search_round_for_surface(
+    payload: &mut MessagesRequest,
+    round: &RoundOutcome,
+    searched: &[Option<WebSearchResults>],
+    presentation: &mut Vec<Value>,
+    anthropic_strict: bool,
 ) {
     // assistant: text + this round's web_search tool_use (Kiro history requires tool_use<->tool_result pairing)
     let mut assistant_content: Vec<Value> = Vec::new();
@@ -664,7 +773,7 @@ fn append_search_round(
         presentation.push(json!({
             "type": "web_search_tool_result",
             "tool_use_id": srv_id,
-            "content": build_result_block(results)
+            "content": build_result_block_for_surface(results, anthropic_strict)
         }));
     }
     payload.messages.push(Message {
@@ -674,21 +783,37 @@ fn append_search_round(
 }
 
 /// Converts search results into an array of web_search_result blocks (Contract A fields)
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_result_block(results: &Option<WebSearchResults>) -> Vec<Value> {
+    build_result_block_for_surface(results, false)
+}
+
+fn build_result_block_for_surface(
+    results: &Option<WebSearchResults>,
+    anthropic_strict: bool,
+) -> Vec<Value> {
     match results {
         Some(r) => r
             .results
             .iter()
             .map(|item| {
-                let page_age = item.published_date.and_then(|ms| {
-                    chrono::DateTime::from_timestamp_millis(ms)
-                        .map(|dt| dt.format("%B %-d, %Y").to_string())
-                });
+                let raw = item.snippet.as_deref().unwrap_or("");
+                let page_age = super::websearch::infer_page_age(item.published_date, &item.url, raw);
+                let encrypted_content = if anthropic_strict {
+                    super::protocol::encrypt_web_search_blob(
+                        &item.url,
+                        &item.title,
+                        page_age.as_deref(),
+                        raw,
+                    )
+                } else {
+                    raw.to_string()
+                };
                 json!({
                     "type": "web_search_result",
                     "title": item.title,
                     "url": item.url,
-                    "encrypted_content": item.snippet.clone().unwrap_or_default(),
+                    "encrypted_content": encrypted_content,
                     "page_age": page_age
                 })
             })
@@ -773,6 +898,7 @@ fn is_refusal(override_reason: &Option<String>) -> bool {
 /// we reclaim it into a structured `tool_use` instead of passing the raw XML through.
 /// The web_search loop builds its own SSE/content and historically bypassed that
 /// fault tolerance entirely — this is the fix.
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_flush_content(
     presentation: Vec<Value>,
     text: &str,
@@ -780,6 +906,26 @@ fn build_flush_content(
     searched: &[Option<WebSearchResults>],
     invoke_tool_schemas: &super::stream::InvokeToolSchemas,
     tool_name_map: &std::collections::HashMap<String, String>,
+) -> Vec<Value> {
+    build_flush_content_for_surface(
+        presentation,
+        text,
+        tool_uses,
+        searched,
+        invoke_tool_schemas,
+        tool_name_map,
+        None,
+    )
+}
+
+fn build_flush_content_for_surface(
+    presentation: Vec<Value>,
+    text: &str,
+    tool_uses: &[CompletedToolUse],
+    searched: &[Option<WebSearchResults>],
+    invoke_tool_schemas: &super::stream::InvokeToolSchemas,
+    tool_name_map: &std::collections::HashMap<String, String>,
+    tool_id_mapper: Option<&ToolIdMapper>,
 ) -> Vec<Value> {
     let mut content: Vec<Value> = presentation;
     if !text.is_empty() {
@@ -798,11 +944,22 @@ fn build_flush_content(
                 .filter(|(name, _)| name.as_str() != "web_search")
                 .map(|(name, schema)| (name.clone(), schema.clone()))
                 .collect();
-            content.extend(super::stream::extract_invoke_content_blocks(
+            for mut block in super::stream::extract_invoke_content_blocks(
                 text,
                 &reclaim,
                 tool_name_map,
-            ));
+            ) {
+                if let Some(mapper) = tool_id_mapper {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        if let Some(id) = block.get("id").and_then(Value::as_str) {
+                            if !is_anthropic_tool_use_id(id) {
+                                block["id"] = json!(mapper.to_client_id(id));
+                            }
+                        }
+                    }
+                }
+                content.push(block);
+            }
         } else {
             // H2: this round has native tool_use, so text is never turned into calls
             // (this also rules out executing the same command twice).
@@ -823,11 +980,16 @@ fn build_flush_content(
             content.push(json!({
                 "type": "web_search_tool_result",
                 "tool_use_id": srv_id,
-                "content": build_result_block(results)
+                "content": build_result_block_for_surface(results, tool_id_mapper.is_some())
             }));
         } else {
-            // Client tool (exec, get_time, ...): returned to the client verbatim.
-            content.push(tu.to_anthropic_block());
+            // Client tool (exec, get_time, ...): map Kiro tooluse_* IDs to official
+            // `toolu_01...` on strict Anthropic surface so follow-up tool_result maps back.
+            let mut block = tu.to_anthropic_block();
+            if let Some(mapper) = tool_id_mapper {
+                block["id"] = json!(mapper.to_client_id(&tu.id));
+            }
+            content.push(block);
         }
     }
     content
@@ -996,6 +1158,7 @@ struct WebSearchSseEmitter {
     next_block_index: i32,
     active_blocks: BTreeSet<i32>,
     terminal: bool,
+    anthropic_strict: bool,
 }
 
 impl WebSearchSseEmitter {
@@ -1006,6 +1169,7 @@ impl WebSearchSseEmitter {
             next_block_index: 0,
             active_blocks: BTreeSet::new(),
             terminal: false,
+            anthropic_strict: false,
         }
     }
 
@@ -1089,7 +1253,7 @@ impl WebSearchSseEmitter {
                 "content_block": {
                     "type": "web_search_tool_result",
                     "tool_use_id": pending.tool_use_id,
-                    "content": build_result_block(results)
+                    "content": build_result_block_for_surface(results, self.anthropic_strict)
                 }
             }),
         ))
@@ -1105,6 +1269,7 @@ impl WebSearchSseEmitter {
         .await;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn finish(
         &mut self,
         content: Vec<Value>,
@@ -1113,13 +1278,27 @@ impl WebSearchSseEmitter {
         thinking: &str,
         metering: Option<&MeteringEvent>,
     ) {
+        self.finish_with_stop_sequence(content, stop_reason, None, token_usage, thinking, metering)
+            .await;
+    }
+
+    async fn finish_with_stop_sequence(
+        &mut self,
+        content: Vec<Value>,
+        stop_reason: &str,
+        stop_sequence: Option<&str>,
+        token_usage: TokenUsage,
+        thinking: &str,
+        metering: Option<&MeteringEvent>,
+    ) {
+        let web_search_count = content
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("server_tool_use"))
+            .count();
         let content = without_web_search_presentation(content);
         let (mut events, next_index) = build_sse_content_events(&content, self.next_block_index);
         self.next_block_index = next_index;
-        // Keep the extension on a standard Anthropic event so ordinary Messages
-        // clients can ignore the unknown field. Responses consumes it before
-        // translating that event, which puts reasoning ahead of final answer/tools.
-        let reasoning_attached_to_content = if thinking.is_empty() {
+        let reasoning_attached_to_content = if self.anthropic_strict || thinking.is_empty() {
             false
         } else if let Some(first) = events.first_mut() {
             first.data["kiro_thinking"] = json!(thinking);
@@ -1139,17 +1318,25 @@ impl WebSearchSseEmitter {
             "cache_read_input_tokens": token_usage.cache_read_input_tokens
         });
         self.cache_usage.attach_creation_details(&mut usage, token_usage.cache_write_input_tokens);
-        if let Some(metering) = metering {
+        if self.anthropic_strict {
+            if web_search_count > 0 {
+                usage["server_tool_use"] = json!({ "web_search_requests": web_search_count });
+            }
+            usage["service_tier"] = json!("standard");
+        } else if let Some(metering) = metering {
             usage["credit_usage"] = json!(metering.usage);
             usage["credit_unit"] = json!(metering.unit);
             usage["credit_unit_plural"] = json!(metering.unit_plural);
         }
         let mut message_delta = json!({
             "type": "message_delta",
-            "delta": {"stop_reason": stop_reason},
+            "delta": {
+                "stop_reason": stop_reason,
+                "stop_sequence": stop_sequence
+            },
             "usage": usage
         });
-        if !reasoning_attached_to_content && !thinking.is_empty() {
+        if !self.anthropic_strict && !reasoning_attached_to_content && !thinking.is_empty() {
             message_delta["kiro_thinking"] = json!(thinking);
         }
         self.send(SseEvent::new("message_delta", message_delta))
@@ -1193,10 +1380,6 @@ async fn while_receiver_open<F>(sender: &mpsc::Sender<Bytes>, future: F) -> Opti
 where
     F: Future,
 {
-    // Keep the future in an owned pin so the cancellation branch can explicitly
-    // drop it before returning. This is important for cancellation-safe usage
-    // settlement: callers may inspect accounting immediately after this helper
-    // resolves.
     let mut future = Box::pin(future);
     let result = tokio::select! {
         biased;
@@ -1208,7 +1391,7 @@ where
 }
 
 fn initial_stream_event(model: &str, input_tokens: i32) -> SseEvent {
-    let message_id = format!("msg_{}", &Uuid::new_v4().to_string().replace('-', "")[..24]);
+    let message_id = generate_message_id();
     SseEvent::new(
         "message_start",
         json!({
@@ -1223,19 +1406,40 @@ fn initial_stream_event(model: &str, input_tokens: i32) -> SseEvent {
                 "stop_sequence": null,
                 "usage": {
                     "input_tokens": input_tokens.max(0),
-                    "output_tokens": 0,
+                    "output_tokens": 1,
                     "cache_creation_input_tokens": 0,
-                    "cache_read_input_tokens": 0
+                    "cache_read_input_tokens": 0,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 0,
+                        "ephemeral_1h_input_tokens": 0
+                    },
+                    "service_tier": "standard"
                 }
             }
         }),
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn render_channel_sse(initial_event: SseEvent, receiver: mpsc::Receiver<Bytes>) -> Response {
-    let initial = stream::iter([Ok::<Bytes, Infallible>(Bytes::from(
+    render_channel_sse_with_proxy(initial_event, receiver, false, false)
+}
+
+fn render_channel_sse_with_proxy(
+    initial_event: SseEvent,
+    receiver: mpsc::Receiver<Bytes>,
+    is_proxied: bool,
+    anthropic_strict: bool,
+) -> Response {
+    let mut initial_frames = vec![Ok::<Bytes, Infallible>(Bytes::from(
         initial_event.to_sse_string(),
-    ))]);
+    ))];
+    if anthropic_strict {
+        initial_frames.push(Ok::<Bytes, Infallible>(Bytes::from(
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+        )));
+    }
+    let initial = stream::iter(initial_frames);
     let keepalive = interval_at(
         Instant::now() + Duration::from_secs(WEB_SEARCH_PING_INTERVAL_SECS),
         Duration::from_secs(WEB_SEARCH_PING_INTERVAL_SECS),
@@ -1257,32 +1461,47 @@ fn render_channel_sse(initial_event: SseEvent, receiver: mpsc::Receiver<Bytes>) 
         },
     );
 
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-cache")
-        .header("x-accel-buffering", "no")
-        .header(header::CONNECTION, "keep-alive")
+        .header(header::CONNECTION, "keep-alive");
+    if is_proxied {
+        builder = builder.header("x-accel-buffering", "no");
+    }
+    builder
         .body(Body::from_stream(initial.chain(updates)))
         .unwrap()
 }
 
-async fn response_error_details(response: Response) -> (String, String) {
+async fn response_error_details(response: Response, anthropic_strict: bool) -> (String, String) {
     let status = response.status();
     let body = to_bytes(response.into_body(), 1024 * 1024)
         .await
         .unwrap_or_default();
     let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let error_type = value
+    let raw_type = value
         .pointer("/error/type")
         .and_then(Value::as_str)
-        .unwrap_or("api_error")
-        .to_string();
+        .unwrap_or("api_error");
+    let error_type = if anthropic_strict
+        && matches!(raw_type, "upstream_error" | "internal_error")
+    {
+        "api_error".to_string()
+    } else {
+        raw_type.to_string()
+    };
     let message = value
         .pointer("/error/message")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .unwrap_or_else(|| format!("web_search agentic loop failed with HTTP {status}"));
+        .unwrap_or_else(|| {
+            if anthropic_strict {
+                "Internal server error".to_string()
+            } else {
+                format!("web_search agentic loop failed with HTTP {status}")
+            }
+        });
     (error_type, message)
 }
 
@@ -1311,12 +1530,16 @@ fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_web_search(
     provider: &Arc<KiroProvider>,
     tool_use: &CompletedToolUse,
     tracer: &RequestTracer,
     group: Option<&str>,
     final_round: bool,
+    anthropic_strict: bool,
+    allowed_domains: &[String],
+    blocked_domains: &[String],
     emitter: &mut Option<&mut WebSearchSseEmitter>,
 ) -> anyhow::Result<Option<WebSearchResults>> {
     let query = tool_query(tool_use);
@@ -1328,9 +1551,18 @@ async fn execute_web_search(
 
     let result = if let Some(query) = query {
         log_normalized_web_search_query(tool_use, &query);
-        let (_, mcp_request) = websearch::create_mcp_request(&query);
+        let upstream_query =
+            websearch::apply_domain_query_directives(&query, allowed_domains, blocked_domains);
+        let (_, mcp_request) = websearch::create_mcp_request(&upstream_query);
         match websearch::call_mcp_api(provider, &mcp_request, Some(tracer), group).await {
-            Ok(response) => websearch::parse_search_results(&response),
+            Ok(response) => websearch::parse_search_results(&response).map(|r| {
+                let r = if anthropic_strict {
+                    websearch::sanitize_web_search_results(&query, r)
+                } else {
+                    r
+                };
+                websearch::filter_web_search_results_by_domains(r, allowed_domains, blocked_domains)
+            }),
             Err(error) if websearch::is_no_results_mcp_error(&error) => {
                 tracing::warn!(
                     final_round,
@@ -1402,13 +1634,70 @@ pub(super) struct WebSearchRefusalFallback {
     pub conversation_id: String,
 }
 
+/// Strict Anthropic protocol context passed into `run_web_search_loop` when
+/// handling an official `/v1/messages` request.
+#[derive(Clone)]
+pub(super) struct WebSearchAnthropicContext {
+    pub request_id: String,
+    pub canonical_model: String,
+    pub is_proxied: bool,
+    pub tool_id_mapper: SharedToolIdMapper,
+    pub sig_authority: SharedThinkingSignatureAuthority,
+}
+
+async fn evaluate_websearch_round_cache_deferred(
+    cache_meter: Option<&SharedCacheMeter>,
+    payload: &mut MessagesRequest,
+    canonical_model_override: Option<&str>,
+    key_id: u64,
+) -> (CacheUsage, super::cache_metering::PendingCacheWrites) {
+    let Some(cache) = cache_meter else {
+        return (
+            CacheUsage::default(),
+            super::cache_metering::PendingCacheWrites::default(),
+        );
+    };
+    if let Some(canonical) = canonical_model_override
+        .map(str::to_string)
+        .filter(|m| m.as_str() != payload.model)
+    {
+        let saved_model = std::mem::replace(&mut payload.model, canonical);
+        let res = super::cache_metering::compute_cache_usage_deferred(cache, payload, key_id).await;
+        payload.model = saved_model;
+        res
+    } else {
+        super::cache_metering::compute_cache_usage_deferred(cache, payload, key_id).await
+    }
+}
+
+fn build_initial_websearch_stream_event(
+    display_model: &str,
+    initial_input_tokens: i32,
+    round0_cache_usage: CacheUsage,
+    anthropic_strict: bool,
+) -> SseEvent {
+    let mut initial_event = initial_stream_event(display_model, initial_input_tokens);
+    if anthropic_strict
+        || round0_cache_usage.policy.is_some()
+        || round0_cache_usage.cache_covered_est > 0
+    {
+        let (input, creation, read) = round0_cache_usage.split_against_total(initial_input_tokens);
+        let usage = &mut initial_event.data["message"]["usage"];
+        usage["input_tokens"] = json!(input);
+        usage["cache_creation_input_tokens"] = json!(creation);
+        usage["cache_read_input_tokens"] = json!(read);
+        round0_cache_usage.attach_creation_details(usage, creation);
+    }
+    initial_event
+}
+
 /// web_search loop entry point
 ///
 /// `stream_client`: whether the client wants SSE (true) or a single JSON response (false).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_web_search_loop(
     provider: Arc<KiroProvider>,
-    payload: MessagesRequest,
+    mut payload: MessagesRequest,
     hook: UsageRecordHook,
     tracer: Arc<RequestTracer>,
     stream_client: bool,
@@ -1418,7 +1707,9 @@ pub(super) async fn run_web_search_loop(
     key_id: u64,
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     refusal_fallback: Option<WebSearchRefusalFallback>,
+    anthropic_ctx: Option<WebSearchAnthropicContext>,
 ) -> Response {
+    let anthropic_strict = anthropic_ctx.is_some();
     if !stream_client {
         let mut resp = run_web_search_loop_inner(
             provider,
@@ -1430,44 +1721,55 @@ pub(super) async fn run_web_search_loop(
             cache_meter,
             key_id,
             None,
+            None,
             refusal_fallback,
+            anthropic_ctx,
         )
         .await;
-        super::handlers::attach_custom_headers(
-            &mut resp,
-            custom_headers.as_ref(),
-            &tracer.header_context(None, group.as_deref()),
-        );
+        if !anthropic_strict {
+            super::handlers::attach_custom_headers(
+                &mut resp,
+                custom_headers.as_ref(),
+                &tracer.header_context(None, group.as_deref()),
+            );
+        }
         return resp;
     }
 
+    let canonical_override = anthropic_ctx.as_ref().map(|c| c.canonical_model.clone());
+    let display_model = match canonical_override.as_deref() {
+        Some(m) => m.to_string(),
+        None if anthropic_strict => canonical_anthropic_model_id(&payload.model),
+        None => payload.model.clone(),
+    };
     let initial_input_tokens = token::count_all_tokens_ref(
-        &payload.model,
+        &display_model,
         payload.system.as_deref(),
         &payload.messages,
         payload.tools.as_deref(),
     ) as i32;
-    let reporting_cache = cache_meter.as_ref().and_then(|cache| cache.fixed_usage(&payload)).unwrap_or_default();
-    let mut initial_event = initial_stream_event(&payload.model, initial_input_tokens);
-    if reporting_cache.policy.is_some() {
-        let (input, creation, read) = reporting_cache.split_against_total(initial_input_tokens);
-        let usage = &mut initial_event.data["message"]["usage"];
-        usage["input_tokens"] = json!(input);
-        usage["cache_creation_input_tokens"] = json!(creation);
-        usage["cache_read_input_tokens"] = json!(read);
-        reporting_cache.attach_creation_details(usage, creation);
-    }
+    let (round0_cache_usage, round0_pending_writes) = evaluate_websearch_round_cache_deferred(
+        cache_meter.as_ref(),
+        &mut payload,
+        canonical_override.as_deref(),
+        key_id,
+    )
+    .await;
+    let is_proxied = anthropic_ctx.as_ref().is_some_and(|c| c.is_proxied);
+    let initial_event = build_initial_websearch_stream_event(
+        &display_model,
+        initial_input_tokens,
+        round0_cache_usage,
+        anthropic_strict,
+    );
     let (sender, receiver) = mpsc::channel(WEB_SEARCH_PROGRESS_CAPACITY);
     let tracer_inner = tracer.clone();
     let group_inner = group.clone();
     tokio::spawn(async move {
         let receiver_guard = sender.clone();
         let mut emitter = WebSearchSseEmitter::new(sender);
-        emitter.cache_usage = reporting_cache;
-        // Guard against a panic anywhere in the agentic loop (upstream decode bug,
-        // MCP response parsing, etc.): without this, unwinding drops `emitter`
-        // (and its `sender`) with no terminal frame, so the client's SSE stream
-        // would just end silently instead of surfacing response.failed/error.
+        emitter.cache_usage = round0_cache_usage;
+        emitter.anthropic_strict = anthropic_strict;
         let Some(outcome) = while_receiver_open(
             &receiver_guard,
             AssertUnwindSafe(run_web_search_loop_inner(
@@ -1479,8 +1781,10 @@ pub(super) async fn run_web_search_loop(
                 tool_compatibility_mode,
                 cache_meter,
                 key_id,
+                Some((round0_cache_usage, round0_pending_writes)),
                 Some(&mut emitter),
                 refusal_fallback,
+                anthropic_ctx,
             ))
             .catch_unwind(),
         )
@@ -1492,7 +1796,8 @@ pub(super) async fn run_web_search_loop(
         match outcome {
             Ok(response) => {
                 if !emitter.terminal {
-                    let (error_type, message) = response_error_details(response).await;
+                    let (error_type, message) =
+                        response_error_details(response, anthropic_strict).await;
                     emitter.fail(&error_type, &message).await;
                 }
             }
@@ -1503,19 +1808,21 @@ pub(super) async fn run_web_search_loop(
                 );
                 if !emitter.terminal {
                     emitter
-                        .fail("internal_error", "web_search agentic loop panicked")
+                        .fail("api_error", "Internal server error")
                         .await;
                 }
             }
         }
     });
 
-    let mut resp = render_channel_sse(initial_event, receiver);
-    super::handlers::attach_custom_headers(
-        &mut resp,
-        custom_headers.as_ref(),
-        &tracer.header_context(None, group.as_deref()),
-    );
+    let mut resp = render_channel_sse_with_proxy(initial_event, receiver, is_proxied, anthropic_strict);
+    if !anthropic_strict {
+        super::handlers::attach_custom_headers(
+            &mut resp,
+            custom_headers.as_ref(),
+            &tracer.header_context(None, group.as_deref()),
+        );
+    }
     resp
 }
 
@@ -1529,29 +1836,47 @@ async fn run_web_search_loop_inner(
     tool_compatibility_mode: ToolCompatibilityMode,
     cache_meter: Option<SharedCacheMeter>,
     key_id: u64,
+    mut precomputed_round0_cache: Option<(CacheUsage, super::cache_metering::PendingCacheWrites)>,
     mut emitter: Option<&mut WebSearchSseEmitter>,
     mut refusal_fallback: Option<WebSearchRefusalFallback>,
+    anthropic_ctx: Option<WebSearchAnthropicContext>,
 ) -> Response {
+    let anthropic_strict = anthropic_ctx.is_some();
     let mut presentation: Vec<Value> = Vec::new();
+    let mut all_search_sources: Vec<super::protocol::WebSearchCitationSource> = Vec::new();
     let mut settlement = WebSearchUsageSettlement::new(hook, tracer.clone());
     let mut latest_metering: Option<MeteringEvent> = None;
-    let reporting_cache = cache_meter.as_ref().and_then(|cache| cache.fixed_usage(&payload)).unwrap_or_default();
+    let mut accumulated_cache_usage = cache_meter
+        .as_ref()
+        .and_then(|cache| cache.fixed_usage(&payload, key_id))
+        .unwrap_or_default();
     let mut all_thinking = String::new();
+    let mut last_native_thinking: Option<(String, String)> = None;
 
     for round_idx in 0..=MAX_WEB_SEARCH_ROUNDS {
         let mut empty_retries = 0usize;
         let mut round = loop {
+            let token_count_model = anthropic_ctx
+                .as_ref()
+                .map(|c| c.canonical_model.as_str())
+                .unwrap_or(&payload.model);
             let round_fallback_input_tokens = token::count_all_tokens_ref(
-                &payload.model,
+                token_count_model,
                 payload.system.as_deref(),
                 &payload.messages,
                 payload.tools.as_deref(),
             ) as i32;
-            let round_cache_usage = match cache_meter.as_ref() {
-                Some(cache) => {
-                    super::cache_metering::compute_cache_usage(cache, &payload, key_id).await
+            let (round_cache_usage, round_pending_writes) = match precomputed_round0_cache.take() {
+                Some(pair) => pair,
+                None => {
+                    evaluate_websearch_round_cache_deferred(
+                        cache_meter.as_ref(),
+                        &mut payload,
+                        anthropic_ctx.as_ref().map(|c| c.canonical_model.as_str()),
+                        key_id,
+                    )
+                    .await
                 }
-                None => CacheUsage::default(),
             };
             let (round, credential_id) = match run_round(
                 &provider,
@@ -1561,6 +1886,7 @@ async fn run_web_search_loop_inner(
                 tracer.as_ref(),
                 group.as_deref(),
                 tool_compatibility_mode,
+                anthropic_ctx.as_ref(),
             )
             .await
             {
@@ -1593,8 +1919,30 @@ async fn run_web_search_loop_inner(
                     return failure.response;
                 }
             };
-            let (round_usage, usage_source) =
-                round.resolved_token_usage(round_fallback_input_tokens, round_cache_usage);
+            if let Some(ref cache) = cache_meter {
+                if !round_pending_writes.is_empty() {
+                    super::cache_metering::commit_pending_cache_writes(
+                        cache,
+                        &round_pending_writes,
+                    )
+                    .await;
+                }
+            }
+            if accumulated_cache_usage.policy.is_none() {
+                accumulated_cache_usage.creation_5m_est = accumulated_cache_usage
+                    .creation_5m_est
+                    .saturating_add(round_cache_usage.creation_5m_est);
+                accumulated_cache_usage.creation_1h_est = accumulated_cache_usage
+                    .creation_1h_est
+                    .saturating_add(round_cache_usage.creation_1h_est);
+                accumulated_cache_usage.one_hour = accumulated_cache_usage.creation_1h_est > 0
+                    && accumulated_cache_usage.creation_5m_est == 0;
+            }
+            let (round_usage, usage_source) = round.resolved_token_usage_for_surface(
+                round_fallback_input_tokens,
+                round_cache_usage,
+                anthropic_strict,
+            );
             settlement.add(credential_id, round_usage, round.credits);
             settlement.note_source(usage_source);
             // 跨 round 保留最近一次 meteringEvent 的单位字段；最终响应中的 usage
@@ -1628,6 +1976,14 @@ async fn run_web_search_loop_inner(
                         round = round_idx,
                         "upstream repeated an empty assistant turn after tool_result"
                     );
+                    if let Some(ref ctx) = anthropic_ctx {
+                        return anthropic_error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "api_error",
+                            "Internal server error",
+                            &ctx.request_id,
+                        );
+                    }
                     return (
                         StatusCode::BAD_GATEWAY,
                         Json(ErrorResponse::new(
@@ -1687,6 +2043,11 @@ async fn run_web_search_loop_inner(
                     all_thinking.push_str("\n\n");
                 }
                 all_thinking.push_str(&round.thinking);
+                if let Some(ref sig) = round.thinking_signature {
+                    last_native_thinking = Some((round.thinking.clone(), sig.clone()));
+                }
+            } else if let Some(ref sig) = round.thinking_signature {
+                last_native_thinking = Some((String::new(), sig.clone()));
             }
 
             break round;
@@ -1700,6 +2061,7 @@ async fn run_web_search_loop_inner(
         }
 
         // 拒答是终态：即便本轮带了 web_search，也不再续跑搜索轮次，直接带 refusal 收尾。
+        let (allowed_domains, blocked_domains) = websearch::extract_web_search_domain_filters(&payload);
         if !is_refusal(&round.stop_reason_override)
             && should_search_round(round_idx, &round.tool_uses)
         {
@@ -1713,11 +2075,19 @@ async fn run_web_search_loop_inner(
                     tracer.as_ref(),
                     group.as_deref(),
                     false,
+                    anthropic_strict,
+                    &allowed_domains,
+                    &blocked_domains,
                     &mut emitter,
                 )
                 .await
                 {
-                    Ok(result) => searched.push(result),
+                    Ok(result) => {
+                        if anthropic_strict {
+                            all_search_sources.extend(websearch::extract_citation_sources(&result));
+                        }
+                        searched.push(result);
+                    }
                     Err(e) => {
                         tracing::warn!("web_search MCP call failed: {}", e);
                         let error_message = e.to_string();
@@ -1727,11 +2097,21 @@ async fn run_web_search_loop_inner(
                             last_attempt_outcome(tracer.as_ref()),
                             Some(&error_message),
                         );
-                        return map_provider_error(e);
+                        return if let Some(ref ctx) = anthropic_ctx {
+                            map_provider_error_for_surface(e, true, &ctx.request_id)
+                        } else {
+                            map_provider_error(e)
+                        };
                     }
                 }
             }
-            append_search_round(&mut payload, &round, &searched, &mut presentation);
+            append_search_round_for_surface(
+                &mut payload,
+                &round,
+                &searched,
+                &mut presentation,
+                anthropic_strict,
+            );
             continue;
         }
 
@@ -1757,11 +2137,19 @@ async fn run_web_search_loop_inner(
                     tracer.as_ref(),
                     group.as_deref(),
                     true,
+                    anthropic_strict,
+                    &allowed_domains,
+                    &blocked_domains,
                     &mut emitter,
                 )
                 .await
                 {
-                    Ok(result) => searched.push(result),
+                    Ok(result) => {
+                        if anthropic_strict {
+                            all_search_sources.extend(websearch::extract_citation_sources(&result));
+                        }
+                        searched.push(result);
+                    }
                     Err(e) => {
                         tracing::warn!("web_search MCP call (final round) failed: {}", e);
                         let error_message = e.to_string();
@@ -1771,21 +2159,104 @@ async fn run_web_search_loop_inner(
                             last_attempt_outcome(tracer.as_ref()),
                             Some(&error_message),
                         );
-                        return map_provider_error(e);
+                        return if let Some(ref ctx) = anthropic_ctx {
+                            map_provider_error_for_surface(e, true, &ctx.request_id)
+                        } else {
+                            map_provider_error(e)
+                        };
                     }
                 }
             } else {
                 searched.push(None);
             }
         }
-        let content = build_flush_content(
+
+        // Enforce client stop_sequences on the final assistant text in strict mode.
+        let mut matched_stop_sequence: Option<String> = None;
+        if anthropic_strict && round.stop_reason_override.is_none() && !round.text.is_empty() {
+            if let Some(seqs) = payload.stop_sequences.as_ref().filter(|s| !s.is_empty()) {
+                let mut matcher = StopSequenceMatcher::new(seqs.clone());
+                let out = matcher.push(&round.text);
+                if let Some(matched) = out.matched {
+                    round.text = out.emit;
+                    matched_stop_sequence = Some(matched);
+                    round.stop_reason_override = Some("stop_sequence".to_string());
+                } else {
+                    let mut final_text = out.emit;
+                    final_text.push_str(&matcher.finish());
+                    round.text = final_text;
+                }
+            }
+        }
+
+        let presentation_len = presentation.len();
+        let mut content = build_flush_content_for_surface(
             presentation.clone(),
             &round.text,
             &round.tool_uses,
             &searched,
             &round.invoke_tool_schemas,
             &round.tool_name_map,
+            anthropic_ctx.as_ref().map(|c| c.tool_id_mapper.as_ref()),
         );
+        // Attach official Anthropic `web_search_result_location` citations to final assistant
+        // text blocks grounded against the executed `web_search_result` entries.
+        if anthropic_strict && !all_search_sources.is_empty() && !is_refusal(&round.stop_reason_override) {
+            let mut expanded = Vec::with_capacity(content.len());
+            for block in content {
+                if block.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(orig_text) = block.get("text").and_then(Value::as_str) {
+                        if let Some(cited) = super::protocol::build_web_search_cited_text_blocks(
+                            orig_text,
+                            &all_search_sources,
+                        ) {
+                            expanded.extend(cited);
+                            continue;
+                        }
+                    }
+                }
+                expanded.push(block);
+            }
+            content = expanded;
+        }
+        // When strict mode + client requested thinking, emit a signed Anthropic
+        // `thinking` block rather than dropping it or emitting `kiro_thinking`.
+        if let Some(ref ctx) = anthropic_ctx {
+            if payload.thinking.as_ref().is_some_and(|t| t.is_enabled())
+                && !all_thinking.is_empty()
+            {
+                let canonical_model =
+                    super::protocol::canonical_anthropic_model_id(&payload.model);
+                let omit_display = payload
+                    .thinking
+                    .as_ref()
+                    .is_some_and(|t| t.omits_thinking_display(&canonical_model));
+                let model_family = model_family_for_signature(&payload.model);
+                let bound_text = if omit_display {
+                    ""
+                } else {
+                    all_thinking.as_str()
+                };
+                let signature = ctx.sig_authority.sign_thinking_with_raw_and_native(
+                    bound_text,
+                    &all_thinking,
+                    last_native_thinking
+                        .as_ref()
+                        .map(|(nt, ns)| (nt.as_str(), ns.as_str())),
+                    &model_family,
+                );
+                let insert_at = presentation_len.min(content.len());
+                content.insert(
+                    insert_at,
+                    json!({
+                        "type": "thinking",
+                        "thinking": bound_text,
+                        "signature": signature
+                    }),
+                );
+            }
+        }
+
         // stop_reason must be computed from the FINAL flushed content, not just
         // round.tool_uses: the <invoke> fault tolerance can reclaim a structured tool_use
         // out of the assistant text (the common leak case where the model emits the call as
@@ -1798,11 +2269,14 @@ async fn run_web_search_loop_inner(
 
         let final_usage = settlement.usage();
         let final_metering = settlement.response_metering(latest_metering.as_ref());
+        let thinking_requested = payload.thinking.as_ref().is_some_and(|t| t.is_enabled());
         if !all_thinking.is_empty() {
-            tracer.set_returned_thinking(
-                crate::admin::trace_db::returned_thinking_mode::NATIVE,
-                all_thinking.chars().count() as u64,
-            );
+            let mode = if thinking_requested {
+                crate::admin::trace_db::returned_thinking_mode::NATIVE
+            } else {
+                crate::admin::trace_db::returned_thinking_mode::SUPPRESSED
+            };
+            tracer.set_returned_thinking(mode, all_thinking.chars().count() as u64);
         } else {
             tracer.set_returned_thinking(
                 crate::admin::trace_db::returned_thinking_mode::NONE,
@@ -1813,11 +2287,12 @@ async fn run_web_search_loop_inner(
         settlement.finish("success", "success", None, None);
 
         return if let Some(emitter) = emitter.as_deref_mut() {
-            emitter.cache_usage = reporting_cache;
+            emitter.cache_usage = accumulated_cache_usage;
             emitter
-                .finish(
+                .finish_with_stop_sequence(
                     content,
                     &stop_reason,
+                    matched_stop_sequence.as_deref(),
                     final_usage,
                     &all_thinking,
                     final_metering.as_ref(),
@@ -1825,14 +2300,20 @@ async fn run_web_search_loop_inner(
                 .await;
             StatusCode::OK.into_response()
         } else {
+            let display_model = match anthropic_ctx.as_ref() {
+                Some(ctx) => ctx.canonical_model.clone(),
+                None => payload.model.clone(),
+            };
             render_json_with_cache(
-                &payload.model,
+                &display_model,
                 content,
                 &stop_reason,
+                matched_stop_sequence.as_deref(),
                 final_usage,
                 &all_thinking,
                 final_metering.as_ref(),
-                reporting_cache,
+                accumulated_cache_usage,
+                anthropic_strict,
             )
         };
     }
@@ -1844,23 +2325,20 @@ async fn run_web_search_loop_inner(
         Some(outcome::UNKNOWN),
         Some("web_search loop exited unexpectedly"),
     );
-    (
+    let request_id = anthropic_ctx
+        .as_ref()
+        .map(|c| c.request_id.clone())
+        .unwrap_or_else(generate_request_id);
+    anthropic_error_response(
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(ErrorResponse::new(
-            "internal_error",
-            "web_search loop exited unexpectedly",
-        )),
+        "api_error",
+        "Internal server error",
+        &request_id,
     )
-        .into_response()
 }
 
 /// Single JSON response (non-streaming)
-///
-/// `thinking`: optional out-of-band reasoning text. Emitted as a TOP-LEVEL
-/// `kiro_thinking` field (NOT a content block): Anthropic clients ignore
-/// unknown top-level fields and thus never replay an unsigned thinking block
-/// upstream, while the Responses translator picks it up for codex's
-/// reasoning-summary display.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_json(
     model: &str,
     content: Vec<Value>,
@@ -1869,19 +2347,49 @@ pub(crate) fn render_json(
     thinking: &str,
     metering: Option<&MeteringEvent>,
 ) -> Response {
-    render_json_with_cache(model, content, stop_reason, token_usage, thinking, metering, CacheUsage::default())
+    render_json_for_surface(model, content, stop_reason, token_usage, thinking, metering, false)
 }
 
-fn render_json_with_cache(
+/// Surface-aware single JSON response (used by pure WebSearch fast path).
+pub(crate) fn render_json_for_surface(
     model: &str,
     content: Vec<Value>,
     stop_reason: &str,
     token_usage: TokenUsage,
     thinking: &str,
     metering: Option<&MeteringEvent>,
+    anthropic_strict: bool,
+) -> Response {
+    render_json_with_cache(
+        model,
+        content,
+        stop_reason,
+        None,
+        token_usage,
+        thinking,
+        metering,
+        CacheUsage::default(),
+        anthropic_strict,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_json_with_cache(
+    model: &str,
+    content: Vec<Value>,
+    stop_reason: &str,
+    stop_sequence: Option<&str>,
+    token_usage: TokenUsage,
+    thinking: &str,
+    metering: Option<&MeteringEvent>,
     cache_usage: CacheUsage,
+    anthropic_strict: bool,
 ) -> Response {
     let token_usage = token_usage.sanitized();
+    let web_search_count = content
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("server_tool_use"))
+        .count();
     let mut usage = json!({
         "input_tokens": token_usage.uncached_input_tokens,
         "output_tokens": token_usage.output_tokens,
@@ -1889,24 +2397,27 @@ fn render_json_with_cache(
         "cache_read_input_tokens": token_usage.cache_read_input_tokens
     });
     cache_usage.attach_creation_details(&mut usage, token_usage.cache_write_input_tokens);
-    // 透传上游 meteringEvent 的 credit_* 字段，让客户端拿到与 Kiro 后端口径
-    // 一致的计费元数据；只在收到过 meteringEvent 时才追加。
-    if let Some(m) = metering {
+    if anthropic_strict {
+        if web_search_count > 0 {
+            usage["server_tool_use"] = json!({ "web_search_requests": web_search_count });
+        }
+        usage["service_tier"] = json!("standard");
+    } else if let Some(m) = metering {
         usage["credit_usage"] = json!(m.usage);
         usage["credit_unit"] = json!(m.unit);
         usage["credit_unit_plural"] = json!(m.unit_plural);
     }
     let mut body = json!({
-        "id": format!("msg_{}", Uuid::new_v4().to_string().replace('-', "")),
+        "id": generate_message_id(),
         "type": "message",
         "role": "assistant",
         "content": content,
         "model": model,
         "stop_reason": stop_reason,
-        "stop_sequence": null,
+        "stop_sequence": stop_sequence,
         "usage": usage
     });
-    if !thinking.is_empty() {
+    if !anthropic_strict && !thinking.is_empty() {
         body["kiro_thinking"] = json!(thinking);
     }
     (StatusCode::OK, Json(body)).into_response()
@@ -1923,7 +2434,7 @@ fn build_sse_events(
 ) -> Vec<SseEvent> {
     let token_usage = token_usage.sanitized();
     let mut events = Vec::new();
-    let message_id = format!("msg_{}", &Uuid::new_v4().to_string().replace('-', "")[..24]);
+    let message_id = generate_message_id();
 
     events.push(SseEvent::new(
         "message_start",
@@ -1980,13 +2491,48 @@ fn build_sse_content_events(content: &[Value], start_index: i32) -> (Vec<SseEven
         let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if !matches!(
             btype,
-            "text" | "tool_use" | "server_tool_use" | "web_search_tool_result"
+            "thinking" | "text" | "tool_use" | "server_tool_use" | "web_search_tool_result"
         ) {
             continue;
         }
         let index = next_index;
         next_index += 1;
         match btype {
+            "thinking" => {
+                let thinking_text = block.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
+                let signature = block.get("signature").and_then(|v| v.as_str()).unwrap_or("");
+                events.push(SseEvent::new(
+                    "content_block_start",
+                    json!({
+                        "type": "content_block_start", "index": index,
+                        "content_block": {"type": "thinking", "thinking": ""}
+                    }),
+                ));
+                if !thinking_text.is_empty() {
+                    events.push(SseEvent::new(
+                        "content_block_delta",
+                        json!({
+                            "type": "content_block_delta", "index": index,
+                            "delta": {"type": "thinking_delta", "thinking": thinking_text}
+                        }),
+                    ));
+                }
+                if !signature.is_empty() {
+                    events.push(SseEvent::new(
+                        "content_block_delta",
+                        json!({
+                            "type": "content_block_delta", "index": index,
+                            "delta": {"type": "signature_delta", "signature": signature}
+                        }),
+                    ));
+                }
+                events.push(SseEvent::new(
+                    "content_block_stop",
+                    json!({
+                        "type": "content_block_stop", "index": index
+                    }),
+                ));
+            }
             "text" => {
                 let text = block.get("text").and_then(|v| v.as_str()).unwrap_or("");
                 events.push(SseEvent::new(
@@ -1996,6 +2542,17 @@ fn build_sse_content_events(content: &[Value], start_index: i32) -> (Vec<SseEven
                         "content_block": {"type": "text", "text": ""}
                     }),
                 ));
+                if let Some(cites) = block.get("citations").and_then(|v| v.as_array()) {
+                    for cite in cites {
+                        events.push(SseEvent::new(
+                            "content_block_delta",
+                            json!({
+                                "type": "content_block_delta", "index": index,
+                                "delta": {"type": "citations_delta", "citation": cite}
+                            }),
+                        ));
+                    }
+                }
                 events.push(SseEvent::new(
                     "content_block_delta",
                     json!({
@@ -2507,6 +3064,7 @@ mod tests {
         RoundOutcome {
             text: text.to_string(),
             thinking: String::new(),
+            thinking_signature: None,
             tool_uses,
             context_input_tokens: None,
             provider_token_usage: None,
@@ -2536,6 +3094,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            ..Default::default()
         }
     }
 
@@ -3344,17 +3903,17 @@ mod tests {
         let (fallback_usage, fallback_source) =
             fallback_round.resolved_token_usage(500, CacheUsage::default());
         assert_eq!(fallback_source, UsageSource::None);
-        // "fallback output" = 15 个西文字符 → count_tokens 得 5 个输出 token。
-        assert_eq!(fallback_usage.output_tokens, 5);
-        // context 20 - output 5 = 15。
-        assert_eq!(fallback_usage.uncached_input_tokens, 15);
+        // "fallback output" = 2 个输出 token（cl100k_base BPE 口径）。
+        assert_eq!(fallback_usage.output_tokens, 2);
+        // context 20 - output 2 = 18。
+        assert_eq!(fallback_usage.uncached_input_tokens, 18);
         assert_eq!(fallback_usage.cache_write_input_tokens, 0);
         assert_eq!(fallback_usage.cache_read_input_tokens, 0);
         assert!(fallback_usage.output_tokens > 0);
 
         let total = provider_usage.saturating_add(fallback_usage);
-        // provider 轮 3（精确值不扣） + fallback 轮 15 = 18
-        assert_eq!(total.uncached_input_tokens, 18);
+        // provider 轮 3（精确值不扣） + fallback 轮 18 = 21
+        assert_eq!(total.uncached_input_tokens, 21);
         assert_eq!(total.output_tokens, 5 + fallback_usage.output_tokens);
         assert_eq!(total.cache_write_input_tokens, 4);
         assert_eq!(total.cache_read_input_tokens, 7);
@@ -3370,13 +3929,12 @@ mod tests {
         assert_eq!(source, UsageSource::None);
         // 回退值 500 来自 count_all_tokens 的 prompt 估算，本就不含输出，原样返回。
         assert_eq!(usage.uncached_input_tokens, 500);
-        assert_eq!(usage.output_tokens, 5);
+        assert_eq!(usage.output_tokens, 2);
     }
 
     #[test]
     fn multiple_fallback_rounds_each_subtract_their_own_output() {
-        // 两轮都走 contextUsage 回退分支，输出文本相同（"fallback output"
-        // = 15 个西文字符 → count_tokens 得 5 个输出 token），contextUsage 不同。
+        // 两轮都走 contextUsage 回退分支，输出文本相同（"fallback output" -> 2 tokens），contextUsage 不同。
         let mut round_a = round_outcome("fallback output", vec![]);
         round_a.context_input_tokens = Some(20);
         let mut round_b = round_outcome("fallback output", vec![]);
@@ -3386,22 +3944,20 @@ mod tests {
         let (usage_b, source_b) = round_b.resolved_token_usage(500, CacheUsage::default());
         assert_eq!(source_a, UsageSource::None);
         assert_eq!(source_b, UsageSource::None);
-        assert_eq!(usage_a.output_tokens, 5);
-        assert_eq!(usage_b.output_tokens, 5);
-        // 逐轮扣减：20-5=15，30-5=25。
-        assert_eq!(usage_a.uncached_input_tokens, 15);
-        assert_eq!(usage_b.uncached_input_tokens, 25);
+        assert_eq!(usage_a.output_tokens, 2);
+        assert_eq!(usage_b.output_tokens, 2);
+        // 逐轮扣减：20-2=18，30-2=28。
+        assert_eq!(usage_a.uncached_input_tokens, 18);
+        assert_eq!(usage_b.uncached_input_tokens, 28);
 
         let total = usage_a.saturating_add(usage_b);
-        // 累计必须等于两轮各自 (context - output) 之和 = 15 + 25 = 40。
-        // 若实现只在累加后扣一次输出，这里会得到 (20+30) - 5 = 45；
-        // 若完全不扣，会得到 50。两种错法都会在这条断言上失败。
+        // 累计必须等于两轮各自 (context - output) 之和 = 18 + 28 = 46。
         assert_eq!(
             usage_a.uncached_input_tokens + usage_b.uncached_input_tokens,
-            40
+            46
         );
-        assert_eq!(total.uncached_input_tokens, 40);
-        assert_eq!(total.output_tokens, 10);
+        assert_eq!(total.uncached_input_tokens, 46);
+        assert_eq!(total.output_tokens, 4);
         // 无断点时不做 cache 分摊，两项恒为 0。
         assert_eq!(total.cache_write_input_tokens, 0);
         assert_eq!(total.cache_read_input_tokens, 0);
@@ -3410,7 +3966,7 @@ mod tests {
     #[test]
     fn fallback_round_splits_total_with_cache_metering() {
         let mut round = round_outcome("fallback output", vec![]);
-        round.context_input_tokens = Some(105);
+        round.context_input_tokens = Some(102);
         let cache_usage = CacheUsage {
             cache_read: 60,
             cache_covered_est: 80,
@@ -3420,12 +3976,12 @@ mod tests {
 
         let (usage, source) = round.resolved_token_usage(999, cache_usage);
 
-        // context 105 includes 5 output tokens, leaving a 100-token prompt.
+        // context 102 includes 2 output tokens, leaving a 100-token prompt.
         // CacheMeter covers 80%: 60 read + 20 write + 20 ordinary input.
         assert_eq!(usage.uncached_input_tokens, 20);
         assert_eq!(usage.cache_write_input_tokens, 20);
         assert_eq!(usage.cache_read_input_tokens, 60);
-        assert_eq!(usage.output_tokens, 5);
+        assert_eq!(usage.output_tokens, 2);
         assert_eq!(source, UsageSource::Simulated);
         assert_eq!(usage.total_input_tokens(), 100);
     }
@@ -3813,5 +4369,89 @@ mod tests {
         assert!(usage.get("credit_usage").is_none());
         assert!(usage.get("credit_unit").is_none());
         assert!(usage.get("credit_unit_plural").is_none());
+    }
+
+    #[tokio::test]
+    async fn websearch_initial_stream_event_reports_breakpoint_cache_and_ttl_details_on_first_frame() {
+        use crate::anthropic::cache_metering::{
+            CacheMeter, commit_pending_cache_writes, compute_cache_usage_deferred,
+        };
+
+        let cache = CacheMeter::new(None).with_min_token_threshold(true);
+        let large_system = "Reference system prompt for web_search streaming cache test. ".repeat(600);
+        let mut turn1: MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 4096,
+            "system": [{
+                "type": "text",
+                "text": large_system,
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }],
+            "tools": [{
+                "type": "web_search_20250305",
+                "name": "web_search",
+                "max_uses": 5
+            }],
+            "metadata": {
+                "user_id": "session_90b163ff-2407-5346-9776-55e37193b747"
+            },
+            "messages": [{
+                "role": "user",
+                "content": "Search for the latest Rust compiler release notes."
+            }]
+        }))
+        .unwrap();
+
+        let total1 = token::count_all_tokens_ref(
+            &turn1.model,
+            turn1.system.as_deref(),
+            &turn1.messages,
+            turn1.tools.as_deref(),
+        ) as i32;
+        let (u1, p1) = compute_cache_usage_deferred(&cache, &turn1, 99).await;
+        let ev1 = build_initial_websearch_stream_event("claude-opus-5-5", total1, u1, true);
+        let usage1 = &ev1.data["message"]["usage"];
+        let in1 = usage1["input_tokens"].as_i64().unwrap() as i32;
+        let cw1 = usage1["cache_creation_input_tokens"].as_i64().unwrap() as i32;
+        let cr1 = usage1["cache_read_input_tokens"].as_i64().unwrap() as i32;
+        assert!(cw1 >= 4096, "message_start must report cache_creation on turn 1, got {cw1}");
+        assert_eq!(cr1, 0);
+        assert_eq!(in1 + cw1 + cr1, total1);
+        assert_eq!(
+            usage1["cache_creation"]["ephemeral_1h_input_tokens"].as_i64().unwrap() as i32,
+            cw1,
+            "1h TTL details must be preserved in message_start"
+        );
+        assert_eq!(
+            usage1["cache_creation"]["ephemeral_5m_input_tokens"].as_i64().unwrap() as i32,
+            0
+        );
+
+        // Commit turn 1 after simulated upstream success, then verify turn 2 message_start hits cache_read!
+        commit_pending_cache_writes(&cache, &p1).await;
+
+        turn1.messages.push(crate::anthropic::types::Message {
+            role: "assistant".to_string(),
+            content: json!("Rust 1.88 was released recently."),
+        });
+        turn1.messages.push(crate::anthropic::types::Message {
+            role: "user".to_string(),
+            content: json!("Summarize its stabilization highlights."),
+        });
+        let total2 = token::count_all_tokens_ref(
+            &turn1.model,
+            turn1.system.as_deref(),
+            &turn1.messages,
+            turn1.tools.as_deref(),
+        ) as i32;
+        let (u2, _p2) = compute_cache_usage_deferred(&cache, &turn1, 99).await;
+        let ev2 = build_initial_websearch_stream_event("claude-opus-5-5", total2, u2, true);
+        let usage2 = &ev2.data["message"]["usage"];
+        let in2 = usage2["input_tokens"].as_i64().unwrap() as i32;
+        let cw2 = usage2["cache_creation_input_tokens"].as_i64().unwrap() as i32;
+        let cr2 = usage2["cache_read_input_tokens"].as_i64().unwrap() as i32;
+        assert!(cr2 >= 4096, "message_start must report cache_read on turn 2, got {cr2}");
+        assert_eq!(cw2, 0);
+        assert_eq!(in2 + cw2 + cr2, total2);
     }
 }

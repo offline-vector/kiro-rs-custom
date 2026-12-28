@@ -7,7 +7,7 @@ use axum::{
     extract::State,
     http::{Request, StatusCode},
     middleware::Next,
-    response::{IntoResponse, Json, Response},
+    response::Response,
 };
 
 use crate::admin::client_keys::{KeyAuth, SharedClientKeyManager};
@@ -17,7 +17,11 @@ use crate::common::auth;
 use crate::kiro::provider::KiroProvider;
 
 use super::cache_metering::SharedCacheMeter;
-use super::types::ErrorResponse;
+use super::protocol::{
+    AnthropicRateLimiter, MessageBatchStore, RateLimitHeaderProfile, SharedAnthropicRateLimiter,
+    SharedMessageBatchStore, SharedThinkingSignatureAuthority, SharedToolIdMapper,
+    ThinkingSignatureAuthority, ToolIdMapper, anthropic_error_response, generate_request_id,
+};
 
 /// 命中的鉴权上下文（注入到请求扩展，供 handler 记录用量）
 #[derive(Clone, Debug)]
@@ -33,6 +37,15 @@ pub struct KeyContext {
 }
 
 /// 应用共享状态
+/// 可选的外部 Anthropic 服务端工具透传配置（仅用于 `web_fetch*` 混合分流）
+#[derive(Clone, Debug)]
+pub struct WebFetchUpstreamConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub proxy: Option<crate::http_client::ProxyConfig>,
+    pub tls_backend: crate::model::config::TlsBackend,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     /// Kiro Provider（可选，用于实际 API 调用）
@@ -56,6 +69,22 @@ pub struct AppState {
     pub custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     /// 上游内容过滤拒答自动回退管理器（热重载）
     pub refusal_fallback: Option<crate::model::refusal_fallback::RefusalFallbackManager>,
+    /// 双向 Kiro <-> Anthropic `toolu_01...` ID 映射器
+    pub tool_id_mapper: SharedToolIdMapper,
+    /// thinking 签名签发与篡改验证权威
+    pub thinking_sig_authority: SharedThinkingSignatureAuthority,
+    /// Anthropic 响应限流头状态追踪器
+    pub rate_limiter: SharedAnthropicRateLimiter,
+    /// Message Batches 内存状态存储
+    pub message_batches: SharedMessageBatchStore,
+    /// 是否启用严格 Anthropic 协议兼容模式（默认 true）
+    pub anthropic_strict_compat: bool,
+    /// 是否启用下游中转与旧版客户端入参无损兼容模式（嵌入式/单测默认 false；主程序按配置默认 true）
+    pub anthropic_relay_compat: bool,
+    /// Anthropic 限流响应头风格（auto / standard / oauth）
+    pub rate_limit_header_profile: RateLimitHeaderProfile,
+    /// 可选 `web_fetch*` 服务端工具透传上游（默认 None）
+    pub web_fetch_upstream: Option<Arc<WebFetchUpstreamConfig>>,
 }
 
 impl AppState {
@@ -72,6 +101,8 @@ impl AppState {
         extract_thinking: bool,
         tool_compatibility_mode: crate::model::config::ToolCompatibilityMode,
     ) -> Self {
+        let thinking_sig_authority = Arc::new(ThinkingSignatureAuthority::new_ephemeral());
+        super::protocol::register_global_thinking_sig_authority(&thinking_sig_authority);
         Self {
             kiro_provider: None,
             extract_thinking,
@@ -83,6 +114,14 @@ impl AppState {
             trace_store: None,
             custom_headers: None,
             refusal_fallback: None,
+            tool_id_mapper: Arc::new(ToolIdMapper::new()),
+            thinking_sig_authority,
+            rate_limiter: Arc::new(AnthropicRateLimiter::new()),
+            message_batches: Arc::new(MessageBatchStore::new()),
+            anthropic_strict_compat: true,
+            anthropic_relay_compat: false,
+            rate_limit_header_profile: RateLimitHeaderProfile::Auto,
+            web_fetch_upstream: None,
         }
     }
 
@@ -134,6 +173,43 @@ impl AppState {
         self.refusal_fallback = refusal_fallback;
         self
     }
+
+    /// 注入持久化 thinking 签名权威
+    pub fn with_thinking_sig_authority(
+        mut self,
+        authority: SharedThinkingSignatureAuthority,
+    ) -> Self {
+        super::protocol::register_global_thinking_sig_authority(&authority);
+        self.thinking_sig_authority = authority;
+        self
+    }
+
+    /// 配置严格 Anthropic 协议兼容模式开关
+    pub fn with_anthropic_strict_compat(mut self, enabled: bool) -> Self {
+        self.anthropic_strict_compat = enabled;
+        self
+    }
+
+    /// 配置下游中转与旧版客户端入参无损兼容模式开关
+    pub fn with_anthropic_relay_compat(mut self, enabled: bool) -> Self {
+        self.anthropic_relay_compat = enabled;
+        self
+    }
+
+    /// 配置限流响应头风格
+    pub fn with_rate_limit_header_profile(mut self, profile: RateLimitHeaderProfile) -> Self {
+        self.rate_limit_header_profile = profile;
+        self
+    }
+
+    /// 配置可选 `web_fetch*` 服务端工具混合分流上游
+    pub fn with_web_fetch_upstream(
+        mut self,
+        upstream: Option<WebFetchUpstreamConfig>,
+    ) -> Self {
+        self.web_fetch_upstream = upstream.map(Arc::new);
+        self
+    }
 }
 
 /// API Key 认证中间件
@@ -148,8 +224,13 @@ pub async fn auth_middleware(
     let presented = match auth::extract_api_key(&request) {
         Some(k) => k,
         None => {
-            let error = ErrorResponse::authentication_error();
-            return (StatusCode::UNAUTHORIZED, Json(error)).into_response();
+            let request_id = generate_request_id();
+            return anthropic_error_response(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "x-api-key header is required",
+                &request_id,
+            );
         }
     };
 
@@ -166,48 +247,55 @@ pub async fn auth_middleware(
                 });
                 return next.run(request).await;
             }
-            KeyAuth::OverLimit { used, limit, .. } => {
-                let error = ErrorResponse::new(
+            KeyAuth::OverLimit { .. } | KeyAuth::CallsOverLimit { .. } => {
+                let request_id = generate_request_id();
+                let mut resp = anthropic_error_response(
+                    StatusCode::TOO_MANY_REQUESTS,
                     "rate_limit_error",
-                    format!(
-                        "该 API Key 已达到积分使用上限（已用 {:.2} / 上限 {:.2}），请联系管理员调整额度或重置统计",
-                        used, limit
-                    ),
+                    "Number of requests or usage has exceeded your organization's rate limit. Please try again later.",
+                    &request_id,
                 );
-                return (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response();
-            }
-            KeyAuth::CallsOverLimit { used, limit, .. } => {
-                let error = ErrorResponse::new(
-                    "rate_limit_error",
-                    format!(
-                        "该 API Key 已达到有效调用次数上限（已用 {} / 上限 {}），请联系管理员调整额度或重置统计",
-                        used, limit
-                    ),
+                resp.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static("60"),
                 );
-                return (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response();
+                return resp;
             }
             KeyAuth::NotFound => {}
         }
     }
 
-    let error = ErrorResponse::authentication_error();
-    (StatusCode::UNAUTHORIZED, Json(error)).into_response()
+    let request_id = generate_request_id();
+    let has_x_api_key = request.headers().contains_key("x-api-key");
+    let has_bearer = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim_start().len() >= 7 && s.trim_start()[..7].eq_ignore_ascii_case("bearer "));
+    let message = if !has_x_api_key && has_bearer {
+        "Invalid bearer token"
+    } else {
+        "invalid x-api-key"
+    };
+    anthropic_error_response(
+        StatusCode::UNAUTHORIZED,
+        "authentication_error",
+        message,
+        &request_id,
+    )
 }
 
 /// CORS 中间件层
 ///
-/// **安全说明**：当前配置允许所有来源（Any），这是为了支持公开 API 服务。
-/// 如果需要更严格的安全控制，请根据实际需求配置具体的允许来源、方法和头信息。
-///
-/// # 配置说明
-/// - `allow_origin(Any)`: 允许任何来源的请求
-/// - `allow_methods(Any)`: 允许任何 HTTP 方法
-/// - `allow_headers(Any)`: 允许任何请求头
+/// 使用 `mirror_request()`：仅在浏览器显式携带 `Origin` 请求头时回显对应来源，
+/// 对无 `Origin` 的服务端/SDK 请求不注入 `access-control-allow-origin: *` 或静态
+/// `access-control-expose-headers` 代理指纹；实际暴露的响应头由 `protocol.rs` 按
+/// 本次响应是否携带标准/OAuth 限流头在存在 `Origin` 时动态设置。
 pub fn cors_layer() -> tower_http::cors::CorsLayer {
-    use tower_http::cors::{Any, CorsLayer};
+    use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
     CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::mirror_request())
         .allow_methods(Any)
         .allow_headers(Any)
 }
